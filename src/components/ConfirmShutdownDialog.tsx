@@ -1,7 +1,11 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { createPortal } from "react-dom";
+import { useTranslation } from "react-i18next";
 import { useModalPresence } from "../hooks/useModalPresence";
+import { useOverlayClose } from "../hooks/useOverlayClose";
+import { useFocusTrap } from "../hooks/useFocusTrap";
 import { PowerOffIcon } from "./ui/icons";
+import "../styles/dialogs.css";
 
 const CONFIRM_PHRASE = "poweroff";
 
@@ -12,6 +16,8 @@ interface ConfirmShutdownDialogProps {
   title: string;
   description: string;
   confirmLabel?: string;
+  /** Lines naming running work this action will stop; rendered in a danger box. */
+  warnings?: string[];
 }
 
 function useEscape(enabled: boolean, onClose: () => void) {
@@ -32,13 +38,17 @@ export function ConfirmShutdownDialog({
   title,
   description,
   confirmLabel = "Shut down",
+  warnings,
 }: ConfirmShutdownDialogProps) {
+  const { t } = useTranslation("overview");
   const [phrase, setPhrase] = useState("");
   const [acknowledged, setAcknowledged] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
   const titleId = useId();
   const { mounted, visible } = useModalPresence(open);
+  const trapRef = useFocusTrap(mounted);
+  const overlayClose = useOverlayClose(onClose, !submitting);
 
   useEscape(open && !submitting, onClose);
 
@@ -81,47 +91,57 @@ export function ConfirmShutdownDialog({
   return createPortal(
     <div
       className={`modal-overlay${visible ? " is-open" : ""}`}
-      onClick={(e) => {
-        if (submitting) return;
-        if (e.target === e.currentTarget) onClose();
-      }}
+      {...overlayClose}
     >
       <div
-        className="modal-sheet max-w-md"
+        ref={trapRef}
+        className="modal-sheet modal-sheet--narrow"
         role="dialog"
         aria-modal="true"
         aria-labelledby={titleId}
       >
-        <div className="modal-sheet__header flex items-center gap-2 text-danger" id={titleId}>
+        <div className="modal-sheet__header modal-sheet__header--danger">
           <PowerOffIcon className="h-4 w-4 shrink-0" />
-          <span>Danger zone — {title}</span>
+          <h2 className="modal-sheet__title" id={titleId}>
+            {t("shutdown.dangerZone", { title })}
+          </h2>
         </div>
 
-        <div className="modal-sheet__body space-y-3">
-          <p className="text-xs leading-relaxed text-muted">{description}</p>
+        <div className="modal-sheet__body modal-sheet__stack">
+          <p className="modal-sheet__lead">{description}</p>
 
-          <div className="rounded-md border border-danger/35 bg-danger/10 px-3 py-2.5">
-            <p className="text-[11px] font-medium text-danger">
-              This powers off hardware. Running containers and sessions will stop.
-            </p>
+          <div className="danger-box" role="alert">
+            <b>
+              {warnings && warnings.length > 0
+                ? t("shutdown.stopsWork")
+                : t("shutdown.powersOffHardware")}
+            </b>
+            {warnings && warnings.length > 0 ? (
+              <ul>
+                {warnings.map((w, i) => (
+                  <li key={`${i}-${w}`}>{w}</li>
+                ))}
+              </ul>
+            ) : null}
+            <span>{t("shutdown.runningWorkStops")}</span>
           </div>
 
-          <label className="flex cursor-pointer items-start gap-2.5 text-xs text-text">
+          <label className="check-row">
             <input
               type="checkbox"
               checked={acknowledged}
               disabled={submitting}
               onChange={(e) => setAcknowledged(e.target.checked)}
-              className="mt-0.5 h-3.5 w-3.5 shrink-0 accent-[var(--color-danger)]"
             />
-            <span>I understand this cannot be undone from the dashboard.</span>
+            <span>{t("shutdown.acknowledgment")}</span>
           </label>
 
-          <div>
-            <label className="mb-1 block text-xs text-muted">
-              Type <span className="font-mono text-danger">{CONFIRM_PHRASE}</span> to confirm
+          <div className="field">
+            <label htmlFor={`${titleId}-phrase`}>
+              {t("shutdown.typeToConfirmPrefix")} <b className="mono">{CONFIRM_PHRASE}</b> {t("shutdown.typeToConfirmSuffix")}
             </label>
             <input
+              id={`${titleId}-phrase`}
               ref={inputRef}
               type="text"
               autoComplete="off"
@@ -135,7 +155,7 @@ export function ConfirmShutdownDialog({
                   void handleConfirm();
                 }
               }}
-              className="w-full rounded border border-border bg-surface-elevated px-3 py-1.5 font-mono text-xs text-text outline-none focus:border-danger"
+              className="field-input field-input--mono"
               placeholder={CONFIRM_PHRASE}
             />
           </div>
@@ -143,21 +163,17 @@ export function ConfirmShutdownDialog({
 
         <div className="modal-sheet__footer">
           <div className="modal-sheet__footer-actions">
-            <button
-              type="button"
-              onClick={onClose}
-              disabled={submitting}
-              className="rounded-md border border-border bg-surface-elevated px-3 py-1.5 text-xs text-muted transition-colors hover:bg-surface-hover hover:text-text disabled:opacity-50"
-            >
-              Cancel
+            <button type="button" onClick={onClose} disabled={submitting} className="btn btn--ghost">
+              {t("shutdown.cancel")}
             </button>
             <button
               type="button"
               onClick={() => void handleConfirm()}
               disabled={!canConfirm}
-              className="rounded-md border border-danger/50 bg-danger px-3 py-1.5 text-xs font-medium text-white transition-colors hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-40"
+              className="btn btn--danger"
             >
-              {submitting ? "Shutting down…" : confirmLabel}
+              <PowerOffIcon className="h-3.5 w-3.5" />
+              {submitting ? t("shutdown.submitting") : confirmLabel}
             </button>
           </div>
         </div>

@@ -1,0 +1,112 @@
+{
+  "error": {
+    "sparkNotFound": "找不到 Spark",
+    "invalidUrl": "无效 URL",
+    "authenticationRequired": "需要认证",
+    "remoteTokenRequired": "远程访问需要 SPARKDASH_TOKEN",
+    "hostRequired": "需要 lanIp 或 ssh.host",
+    "passwordRequired": "需要密码",
+    "promptIdRequired": "需要 promptId",
+    "orderArray": "body.order 必须是 Spark ID 数组",
+    "disabledDevicesArray": "disabledDevices 必须是数组",
+    "disabledInterfacesArray": "disabledInterfaces 必须是数组",
+    "llmPortsArray": "llmPorts 必须是数组",
+    "invalidPort": "端口无效",
+    "portRequired": "需要端口",
+    "portUnconfigured": "此 Spark 未配置该端口",
+    "primaryPort": "无法移除主 LLM 端口",
+    "lastPort": "无法移除最后一个 LLM 端口",
+    "workerApi": "工作节点不提供本地 LLM API",
+    "llmDisabled": "此 Spark 的 LLM 监控已禁用",
+    "comfyDisabled": "此 Spark 的 ComfyUI 监控已禁用",
+    "categoryRequired": "至少选择一个类别",
+    "benchmarkNotFound": "找不到基准测试",
+    "showcaseNotFound": "找不到 Showcase 会话",
+    "modelNotFound": "找不到模型",
+    "jobNotFound": "找不到作业（它可能已被较新的作业替换）",
+    "cancelled": "已取消"
+  },
+  "message": {
+    "shutdownInitiated": "已开始关机",
+    "gpuCapRemoved": "GPU 时钟上限已移除"
+  },
+  "health": {
+    "lowPower": {
+      "title": "GPU 高利用率但功耗偏低",
+      "hint": "内存受限解码时可能正常。先检查工作负载进度和令牌吞吐；若无进度，请检查驱动日志和电源管理设置。",
+      "detail": "连续 {{samples}} 次采样中，利用率为 {{util}}%，但功耗仅 {{power}} W。"
+    },
+    "memory": {
+      "titleWarn": "统一内存不足",
+      "titleCritical": "统一内存接近耗尽",
+      "hint": "内核可能开始终止进程。停止未使用的模型，降低上下文长度或 GPU 内存利用率。",
+      "detail": "总计 {{total}} GB，可用 {{available}} GB。"
+    },
+    "xid": {
+      "title": "NVIDIA Xid 错误",
+      "hint": "在 NVIDIA Xid 目录中查找该代码。重复的驱动类 Xid 可能指向硬件或驱动缺陷。",
+      "detail": "最近一小时内内核记录了 GPU 或驱动错误（启动以来 {{count}} 次）。",
+      "latest": " 最近记录：{{last}}。"
+    },
+    "oom": {
+      "title": "内核因内存不足终止进程",
+      "hint": "某项工作耗尽了内存。降低模型内存使用或停止其他负载。",
+      "detail": "最近一小时内内核因内存不足终止了进程（启动以来 {{count}} 次）。"
+    },
+    "concurrency": {
+      "title": "此节点加载了多个模型",
+      "hint": "重型后端会竞争统一内存。停止未使用的模型以避免内存不足终止。",
+      "detail": "{{count}} 个不同模型正在提供服务，内存使用率为 {{percent}}%。"
+    },
+    "linkSpeed": {
+      "title": "网络链路低于 1 Gb/s",
+      "hint": "检查线缆和交换机端口。降级链路会拖慢每个张量并行步骤。",
+      "detail": "{{device}} 的协商速率为 {{speed}} Mb/s。"
+    },
+    "roceLink": {
+      "hint": "检查线缆、收发器和交换机端口。此端口上的张量并行和 NCCL 流量可能停滞或回退。",
+      "title_one": "一条 RoCE 链路已断开",
+      "title_other": "{{count}} 条 RoCE 链路已断开"
+    },
+    "roceLoss": {
+      "title": "RoCE 正在丢包",
+      "hint": "out_of_buffer、序列或确认超时错误持续增加，可能是网络拥塞或无损网络（PFC/ECN）配置不正确。请对比每台 Spark 与交换机上的 PFC 和信任设置。"
+    },
+    "nasArray": {
+      "titleWarn": "存储阵列需要关注",
+      "titleCritical": "存储阵列已降级",
+      "hint": "更换或重新插好故障硬盘（或失效的热备盘），让阵列完成重建；在阵列完全恢复冗余之前，请确保备份是最新的。"
+    },
+    "nasDriveHealth": {
+      "titleWarn": "硬盘出现早期故障迹象",
+      "titleCritical": "硬盘即将损坏",
+      "hint": "在 NAS 的存储管理器里检查这块硬盘并运行扩展 SMART 测试。备份它所在阵列的数据并计划更换；待处理或无法修复的扇区通常会继续增加。"
+    },
+    "nasDriveTemp": {
+      "titleWarn": "硬盘温度偏高",
+      "titleCritical": "硬盘温度过高",
+      "hint": "检查 NAS 风扇和防尘网、室温，以及通风口是否被遮挡。长期高温会缩短硬盘寿命。"
+    },
+    "nasSsdLife": {
+      "titleWarn": "SSD 接近额定寿命",
+      "hint": "计划更换。磨损的缓存 SSD 可能变为只读或损坏，请在此之前将其移出缓存。"
+    },
+    "nasUps": {
+      "titleWarn": "NAS 正在使用 UPS 电池供电",
+      "titleCritical": "UPS 电池电量低",
+      "hint": "如果市电中断，电池电量不足时 NAS 会关机。若接着市电时电量低，说明它仍在充电或电池正在老化；请查看 UPS 的状态标志。"
+    },
+    "nasUpsBattery": {
+      "titleWarn": "UPS 需要处理",
+      "hint": "重新打开 UPS 输出或退出旁路模式，更换老化的电池，或降低负载，确保停电时能撑住 NAS。"
+    }
+  },
+  "event": {
+    "sparkOnline": "{{name}} 已上线",
+    "sparkOffline": "{{name}} 已离线",
+    "sparkAdded": "已添加 {{name}}",
+    "sparkRemoved": "已移除 {{name}}",
+    "shutdownRequested": "已请求关闭 {{name}}",
+    "wakeSent": "已向 {{name}} 发送 Wake-on-LAN"
+  }
+}

@@ -3,8 +3,24 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-      platforms:
-        - linux/arm64
+      # Nothing is pinned here on purpose: Docker detects the build platform
+      # from the host, so the same file builds the usual arm64 image on a Spark
+      # and a native amd64 image on an x86 box — no QEMU emulation, and none of
+      # "The requested image's platform (linux/arm64) does not match the
+      # detected host platform (linux/amd64/v3)" on `up`.
+      # Cross target a single architecture with DOCKER_DEFAULT_PLATFORM (it also
+      # sets the container platform below, so `up` stays warning-free), and
+      # build every supported architecture into one manifest list with
+      #   docker compose -f docker-compose.yml -f docker-compose.multiarch.yml build
+      args:
+        # Frontend metrics-history retention (hours). Baked in when the frontend is
+        # built: for host builds set VITE_HISTORY_HOURS in the shell that runs
+        # `npm run build`; this arg only matters if you build the image itself.
+        VITE_HISTORY_HOURS: ${VITE_HISTORY_HOURS:-8}
+    # Runs on the platform its image was built for: empty by default, so the
+    # container follows the host platform the build detected. DOCKER_DEFAULT_PLATFORM
+    # pins build and run together when cross-building.
+    platform: ${DOCKER_DEFAULT_PLATFORM:-}
     container_name: sparkDash
     # always: come back after host reboot even if the container was stopped
     # before shutdown (unlike unless-stopped, which stays down after a manual stop).
@@ -22,6 +38,14 @@ services:
     volumes:
       # Live server code — edits apply after --watch reloads the process
       - ./server:/app/server
+      # Prompt catalog imported by DecodeBench / Showcase (not under ./server)
+      - ./src/shared:/app/src/shared:ro
+      - ./src/components/ShowcasePage/showcasePrompts.ts:/app/src/components/ShowcasePage/showcasePrompts.ts:ro
+      # Built frontend, served straight from the host. Rebuild it on the host
+      # (`npm run build`, or `npm run build:watch` to do it on every save) and just
+      # refresh the browser; the container and image are not touched.
+      # The directory must exist before `docker compose up` (run `npm run build` once).
+      - ./dist:/app/dist:ro
       # Mount host filesystem for local Spark metrics
       - /proc:/host/proc:ro
       - /sys:/host/sys:ro
@@ -31,11 +55,54 @@ services:
       - /usr/lib/aarch64-linux-gnu/libnvidia-ml.so.1:/usr/lib/aarch64-linux-gnu/libnvidia-ml.so.1:ro
       # Config + encrypted secrets (passwords survive restarts)
       - ./config:/app/config
+      # Remote Sparks with SSH *key* auth: OpenSSH inside the container uses
+      # /root/.ssh (not the host user's ~/.ssh). Uncomment and point at a
+      # default-named key (id_ed25519 / id_rsa). A custom name like
+      # id_ed25519_shared must be mounted *as* id_ed25519, or set
+      # SSH_IDENTITY_FILE to the path inside the container.
+      # - ${HOME}/.ssh/id_ed25519:/root/.ssh/id_ed25519:ro
     environment:
-      - BIND_HOST=0.0.0.0
+      # Secure default: host-networked service listens only on loopback.
+      # See docs/REMOTE-ACCESS.md; direct non-loopback binds fail closed.
+      - BIND_HOST=${BIND_HOST:-127.0.0.1}
+      - SPARKDASH_TOKEN=${SPARKDASH_TOKEN:-}
+      - SPARKDASH_ALLOW_OPEN_REMOTE=${SPARKDASH_ALLOW_OPEN_REMOTE:-1}
+      - SPARKDASH_ALLOWED_HOSTS=${SPARKDASH_ALLOWED_HOSTS:-}
+      - SPARKDASH_UPDATE_CHECK=${SPARKDASH_UPDATE_CHECK:-}
+      - SPARKDASH_MQTT_PASSWORD=${SPARKDASH_MQTT_PASSWORD:-}
+      - SPARKDASH_HA_TOKEN=${SPARKDASH_HA_TOKEN:-}
+      - SPARKDASH_APIKEYS_BRIDGE_SOCKET=${SPARKDASH_APIKEYS_BRIDGE_SOCKET:-}
+      - SPARKDASH_APIKEYS_BRIDGE_TOKEN=${SPARKDASH_APIKEYS_BRIDGE_TOKEN:-}
       - PORT=5555
       - LLM_PORT=8888
       - NODE_ENV=production
+      # Opt in only if this process shares the physical host's network namespace.
+      # RootlessKit can isolate the daemon even with network_mode: host above.
+      - SPARKDASH_HOST_NETWORK=${SPARKDASH_HOST_NETWORK:-0}
       - HOST_PROC_PATH=/host/proc
       - HOST_SYS_PATH=/host/sys
       - HOST_ROOT_PATH=/host/root
+      # Empty keeps the server defaults and Settings refresh rate in effect.
+      - POLL_INTERVAL_GPU=${POLL_INTERVAL_GPU:-}
+      - POLL_INTERVAL_CPU=${POLL_INTERVAL_CPU:-}
+      - POLL_INTERVAL_NETWORK=${POLL_INTERVAL_NETWORK:-}
+      - POLL_INTERVAL_STORAGE=${POLL_INTERVAL_STORAGE:-}
+      - POLL_INTERVAL_LLM=${POLL_INTERVAL_LLM:-}
+      - POLL_INTERVAL_COMFY=${POLL_INTERVAL_COMFY:-}
+      - POLL_INTERVAL_TAILSCALE=${POLL_INTERVAL_TAILSCALE:-}
+      - POLL_INTERVAL_ATTIC=${POLL_INTERVAL_ATTIC:-}
+      - POLL_INTERVAL_DRIVES=${POLL_INTERVAL_DRIVES:-}
+      - POLL_INTERVAL_NVERR=${POLL_INTERVAL_NVERR:-}
+      - POLL_INTERVAL_BANDWIDTH=${POLL_INTERVAL_BANDWIDTH:-}
+      - POLL_INTERVAL_COMPUTE_APPS=${POLL_INTERVAL_COMPUTE_APPS:-}
+      - POLL_INTERVAL_LIVENESS=${POLL_INTERVAL_LIVENESS:-}
+      - POLL_INTERVAL_HERMES=${POLL_INTERVAL_HERMES:-}
+      - SSH_CONTROL_PERSIST_SECONDS=${SSH_CONTROL_PERSIST_SECONDS:-60}
+      # SSH handshake budget in seconds. Raise it for units reached over a
+      # Tailscale DERP relay, where a 5 s budget makes them flap.
+      - SSH_CONNECT_TIMEOUT=${SSH_CONNECT_TIMEOUT:-5}
+      - MAX_ACTIVE_BENCH_JOBS=${MAX_ACTIVE_BENCH_JOBS:-2}
+      # Cost compare opt-in: fetch the hosted-model price catalog (README: MODEL_PRICES_FETCH).
+      - MODEL_PRICES_FETCH=${MODEL_PRICES_FETCH:-0}
+      - MODEL_PRICES_JSON_PATH=${MODEL_PRICES_JSON_PATH:-}
+      - SSH_IDENTITY_FILE=${SSH_IDENTITY_FILE:-}

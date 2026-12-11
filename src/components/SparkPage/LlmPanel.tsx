@@ -1,74 +1,269 @@
-import { useState, useEffect, useRef, useCallback } from "react";
-import type { LlmMetrics } from "../../api/types";
+import { benchId, llmServerId } from "../../constants";
+import { BenchIcon } from "../bench/BenchIcon";
+import { useState, useEffect, useRef, useCallback, useMemo } from "react";
+import { useTranslation } from "react-i18next";
+import type { ConversationRow, LlmMetrics, LlmBenchTarget } from "../../api/types";
 import { setLlmApiKey, updateLlmPort, updateLlmPorts } from "../../api/client";
-import { Sparkline } from "../ui/Sparkline";
+import { TrendLine } from "../ui/TrendLine";
 import { Panel } from "../ui/Panel";
-import { BotIcon, GearIcon, InfoIcon } from "../ui/icons";
-import { useMetricsHistoryTail } from "../../hooks/metricsStore";
+import { Tag, type TagTone } from "../ui/Tag";
+import { BotIcon, ExpandIcon, FlaskIcon, GearIcon, InfoIcon, ServerIcon } from "../ui/icons";
+import {
+  useMetricsHistory,
+  useMetricsHistoryTail,
+  avgPositive,
+} from "../../hooks/metricsStore";
 import { BenchmarkDialog } from "./BenchmarkDialog";
+import { PrefillBenchDialog } from "./PrefillBenchDialog";
+import { QualityBenchDialog } from "./QualityBenchDialog";
+import { LlmDailyChart } from "./LlmDailyChart";
+import { LlmTokenTotals } from "./LlmTokenTotals";
+import { parseLlmTargetInput } from "../../shared/llmTarget.js";
+import { backendLabel } from "../../shared/llmBackends.js";
+import { formatTokensCompact } from "../../shared/tokenFormat.js";
+import { LlmTrendChart } from "./LlmTrendChart";
+import type { BenchKind } from "./BenchSwitcher";
+import { engineStateLabel } from "./llmEngineState";
+import { isLlmIdle } from "../../shared/llmIdle";
+import { formatSince } from "../../shared/formatSince";
+import { formatKvTokens } from "../../shared/formatBytes";
+import { measuredGenerationTps } from "../../shared/llmRate";
+import { ConversationList } from "./ConversationList";
+import { LlmCachePanel } from "./LlmCachePanel";
 
 interface LlmPanelProps {
   llm: LlmMetrics | null;
   sparkId: string;
+  /** Unit display name — lands on the benchmark share card. */
+  sparkName?: string;
   llmPort: number;
   llmPorts?: number[];
   hasApiKey?: boolean;
+  /** Show "Copy image" in the benchmark dialogs (Settings, off by default). */
+  shareImage?: boolean;
   onRemovePort?: (port: number) => void;
   className?: string;
+  conversations?: ConversationRow[];
+  onAddHarness?: () => void;
 }
 
-const VLLM_METRIC_INFO = {
-  kvCache:
-    "Fraction of the engine’s KV cache memory currently in use (0–100%). High values (≥80%) mean little room for new or long contexts and often lead to queuing or preemptions.",
-  requests:
-    "Run = requests actively generating on the GPU. Wait = accepted but not yet scheduled (capacity or constraints). Growing wait with high KV cache usually means the server is overloaded.",
-  ttftP95:
-    "95th percentile time-to-first-token from vLLM’s history of requests: how long “slow” requests wait until the first output token. Spikes mean queueing, long prefills, or cold paths—not average decode speed.",
-  preempts:
-    "Cumulative times the engine paused a running request to free KV cache for others. Rising under load signals memory pressure; zero is normal when the server is comfortable.",
-  prefixCache:
-    "Lifetime fraction of prefix-cache lookups that hit (hits ÷ queries). Higher means more prompt reuse and less prefill work; — when the series is missing or unused.",
-  e2eP95:
-    "95th percentile end-to-end request latency from vLLM’s history: arrival until the request finishes. Includes queue wait, prefill, and decode—not just token generation speed.",
-  itlP95:
-    "95th percentile inter-token latency (time between successive output tokens) from vLLM’s history. Spikes mean decode stalls or contention; lower is smoother streaming.",
-  mtpAccept:
-    "Lifetime speculative / MTP acceptance rate (accepted draft tokens ÷ drafted tokens). Higher means speculative decoding is paying off; — when speculation is off or unused.",
-} as const;
+function formatKvBytes(n: number): string {
+  const gib = n / 1024 ** 3;
+  if (gib >= 10) return `${Math.round(gib)} GB`;
+  if (gib >= 1) {
+    const v = Math.round(gib * 10) / 10;
+    return `${Number.isInteger(v) ? v.toFixed(0) : v.toFixed(1)} GB`;
+  }
+  return `${Math.round(n / 1024 ** 2)} MB`;
+}
 
-/** Backend badge — neutral surfaces with a single accent dot. No blue/purple. */
-function BackendBadge({ backend }: { backend: string | null }) {
-  if (!backend) return <span className="text-xs text-muted">No backend</span>;
+const REMOTE_STORAGE_KEY = "sparkdash.remote-bench-target";
 
-  const labels: Record<string, string> = {
-    vllm: "vLLM",
-    "llama.cpp": "llama.cpp",
-    sglang: "sgLang",
-    ds4: "ds4",
+function readStoredRemote(): { host: string; port: string; tls: boolean } {
+  try {
+    const raw = localStorage.getItem(REMOTE_STORAGE_KEY);
+    if (!raw) return { host: "", port: "443", tls: true };
+    const v = JSON.parse(raw) as { host?: string; port?: number; tls?: boolean };
+    return {
+      host: typeof v.host === "string" ? v.host : "",
+      port: v.port != null ? String(v.port) : "443",
+      tls: v.tls !== false,
+    };
+  } catch {
+    return { host: "", port: "443", tls: true };
+  }
+}
+
+/** Decode / Prefill / Quality / Showcase launchers — shown even when the live probe is empty
+ *  (remote loopback-bound servers can still be benched via SSH tunnel). */
+function LlmLaunchers({
+  sparkId,
+  llmPort,
+  modelId,
+  onLaunch,
+  onRemoteLaunch,
+}: {
+  sparkId: string;
+  llmPort: number;
+  modelId?: string | null;
+  onLaunch: (kind: BenchKind) => void;
+  onRemoteLaunch: (kind: BenchKind, target: LlmBenchTarget) => void;
+}) {
+  const { t } = useTranslation("spark");
+  const [remoteOpen, setRemoteOpen] = useState(false);
+  const [hostDraft, setHostDraft] = useState(() => readStoredRemote().host);
+  const [portDraft, setPortDraft] = useState(() => readStoredRemote().port);
+  const [tls, setTls] = useState(() => readStoredRemote().tls);
+  const [remoteError, setRemoteError] = useState<string | null>(null);
+  // Only these two local parser errors are translated; unexpected diagnostics stay raw.
+  const remoteErrorText = remoteError === "Enter a host"
+    ? t("llm.remote.enterHost")
+    : remoteError === "Invalid URL" ? t("llm.remote.invalidUrl") : remoteError;
+
+  const persist = (t: LlmBenchTarget) => {
+    try {
+      localStorage.setItem(REMOTE_STORAGE_KEY, JSON.stringify(t));
+    } catch {
+      /* ignore */
+    }
   };
 
+  const applyHostBlur = () => {
+    if (!hostDraft.trim()) return;
+    try {
+      const p = parseLlmTargetInput(hostDraft, portDraft, tls);
+      setHostDraft(p.host);
+      setPortDraft(String(p.port));
+      setTls(p.tls);
+      setRemoteError(null);
+    } catch {
+      /* leave as typed until Run */
+    }
+  };
+
+  const launchRemote = (kind: BenchKind) => {
+    try {
+      const p = parseLlmTargetInput(hostDraft, portDraft, tls);
+      persist(p);
+      setHostDraft(p.host);
+      setPortDraft(String(p.port));
+      setTls(p.tls);
+      setRemoteError(null);
+      onRemoteLaunch(kind, p);
+    } catch (err: unknown) {
+      setRemoteError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const localHint = t("llm.localHint");
+
   return (
-    <span className="llm-badge">
-      <span className="h-1.5 w-1.5 rounded-full bg-accent" />
-      {labels[backend] || backend}
-    </span>
+    <div className="sp-launchers">
+      <div className="sp-btns">
+        {(
+          [
+            ["decode", t("llm.decode"), t("llm.decodeHelp", { hint: localHint })],
+            ["prefill", t("llm.prefill"), t("llm.prefillBenchHelp", { hint: localHint })],
+            ["quality", t("llm.quality"), t("llm.qualityHelp")],
+            ["tool-eval", t("llm.toolEval"), t("llm.toolEvalHelp")],
+          ] as const
+        ).map(([type, label, title]) => (
+          <button
+            key={type}
+            type="button"
+            // Opens the benchmark's own page, already set to this Spark.
+            onClick={() => window.dispatchEvent(new CustomEvent("sparkdash:navigate", { detail: { id: benchId(type), spark: sparkId } }))}
+            className="btn btn--sm"
+            title={title}
+          >
+            <BenchIcon id={type} className="h-3.5 w-3.5" />
+            {label}
+          </button>
+        ))}
+        <button
+          type="button"
+          onClick={() => {
+            const params = new URLSearchParams();
+            if (llmPort) params.set("port", String(llmPort));
+            if (modelId) params.set("model", modelId);
+            const q = params.toString() ? `?${params.toString()}` : "";
+            window.open(`/showcase/${encodeURIComponent(sparkId)}${q}`, "_blank", "noopener,noreferrer");
+          }}
+          className="btn btn--sm"
+        >
+          <ExpandIcon className="h-3.5 w-3.5" />
+          {t("llm.showcase")}
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            setRemoteOpen((v) => !v);
+            setRemoteError(null);
+          }}
+          className={`btn btn--sm btn--ghost sp-btns__end ${remoteOpen ? "is-on" : ""}`}
+          aria-expanded={remoteOpen}
+          title={t("llm.remote.help")}
+        >
+          <ServerIcon className="h-3.5 w-3.5" />
+          {t("llm.remote.title")}
+        </button>
+      </div>
+      {remoteOpen && (
+        <div className="sp-remote">
+          <p className="sp-hint">
+            {t("llm.remote.hint")}
+          </p>
+          <label className="sp-field">
+            <span className="eyebrow">{t("llm.remote.host")}</span>
+            <input
+              type="text"
+              value={hostDraft}
+              onChange={(e) => setHostDraft(e.target.value)}
+              onBlur={applyHostBlur}
+              placeholder="https://name.tailxxxxx.ts.net/v1/models"
+              spellCheck={false}
+              autoCapitalize="off"
+              autoCorrect="off"
+              className="sp-input"
+            />
+          </label>
+          <div className="sp-field-row">
+            <label className="sp-field sp-field--grow">
+              <span className="eyebrow">{t("llm.port")}</span>
+              <input
+                type="number"
+                min={1}
+                max={65535}
+                inputMode="numeric"
+                value={portDraft}
+                onChange={(e) => setPortDraft(e.target.value)}
+                className="sp-input"
+              />
+            </label>
+            <label className="sp-check">
+              <input
+                type="checkbox"
+                checked={tls}
+                onChange={(e) => {
+                  const next = e.target.checked;
+                  setTls(next);
+                  if (next && portDraft === "8888") setPortDraft("443");
+                  if (!next && portDraft === "443") setPortDraft("8888");
+                }}
+              />
+              HTTPS
+            </label>
+          </div>
+          {remoteError && <p className="sp-error">{remoteErrorText}</p>}
+          <div className="sp-btns">
+            <button type="button" onClick={() => launchRemote("decode")} className="btn btn--sm">
+              {t("llm.decode")}
+            </button>
+            <button type="button" onClick={() => launchRemote("prefill")} className="btn btn--sm">
+              {t("llm.prefill")}
+            </button>
+            <button type="button" onClick={() => launchRemote("quality")} className="btn btn--sm">
+              {t("llm.quality")}
+            </button>
+          </div>
+        </div>
+      )}
+    </div>
   );
 }
 
+const POSTURE_TONE: Record<NonNullable<LlmMetrics["posture"]>["level"], TagTone> = {
+  ok: "good",
+  warn: "warn",
+  danger: "bad",
+};
+
 /** Exposure / auth posture from the unauthenticated probe (issue #17). */
-function PostureBadge({
-  posture,
-}: {
-  posture: NonNullable<LlmMetrics["posture"]>;
-}) {
+function PostureBadge({ posture }: { posture: NonNullable<LlmMetrics["posture"]> }) {
   return (
-    <span
-      className={`llm-posture llm-posture--${posture.level}`}
-      title={posture.detail}
-    >
-      <span className="llm-posture__dot" />
+    <Tag tone={POSTURE_TONE[posture.level]} title={posture.detail}>
       {posture.label}
-    </span>
+    </Tag>
   );
 }
 
@@ -89,6 +284,7 @@ function MetricInfoTip({
   setOpenId: (id: string | null) => void;
   align?: "left" | "right";
 }) {
+  const { t } = useTranslation("spark");
   const open = openId === id;
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -107,7 +303,7 @@ function MetricInfoTip({
   useEffect(() => () => clearTimer(), [clearTimer]);
 
   return (
-    <div className="flex items-center gap-1 text-[10px] uppercase tracking-wide text-muted">
+    <div className="sp-tile__label">
       <span>{label}</span>
       <button
         type="button"
@@ -126,14 +322,14 @@ function MetricInfoTip({
         }}
         onMouseLeave={scheduleClose}
         className="relative cursor-pointer opacity-60 hover:opacity-100"
-        aria-label={`${label} info`}
+        aria-label={t("llm.metricInfo", { label })}
       >
         <InfoIcon className="h-2.5 w-2.5" />
         {open && (
           <div
             onMouseEnter={clearTimer}
             onMouseLeave={scheduleClose}
-            className={`absolute top-full z-20 mt-1 w-52 max-w-[min(13rem,calc(100vw-1.5rem))] rounded-md border border-border bg-surface-elevated px-3 py-2 text-left text-[11px] font-normal normal-case leading-snug text-text shadow-lg ${
+            className={`absolute top-full z-20 mt-1 w-52 max-w-[min(13rem,calc(100vw-1.5rem))] rounded-xl border border-border-strong bg-surface-elevated px-3 py-2 text-left text-[11px] font-normal normal-case leading-snug text-text shadow-lg ${
               align === "right" ? "right-0 left-auto" : "left-0 right-auto"
             }`}
           >
@@ -145,25 +341,75 @@ function MetricInfoTip({
   );
 }
 
+type SettingsError =
+  | { kind: "invalidPort" | "saveFailed" }
+  | { kind: "duplicatePort"; port: number }
+  | { kind: "raw"; message: string };
+
 export function LlmPanel({
   llm,
   sparkId,
+  sparkName,
   llmPort,
   llmPorts,
   hasApiKey = false,
+  shareImage = false,
   onRemovePort,
   className,
+  conversations = [],
+  onAddHarness,
 }: LlmPanelProps) {
+  const { t } = useTranslation("spark");
+  const metricInfo = {
+    kvCache: t("llm.metricHelp.kvCache"),
+    requests: t("llm.metricHelp.requests"),
+    ttftMean: t("llm.metricHelp.ttftMean"),
+    ttftP95: t("llm.metricHelp.ttftP95"),
+    preempts: t("llm.metricHelp.preempts"),
+    prefixCache: t("llm.metricHelp.prefixCache"),
+    e2eP95: t("llm.metricHelp.e2eP95"),
+    itlP95: t("llm.metricHelp.itlP95"),
+    mtpAccept: t("llm.metricHelp.mtpAccept"),
+  };
   // Tail keyed by port so multi-port LLM sparklines stay distinct (8b).
   const genHistory = useMetricsHistoryTail(sparkId, `llm:${llmPort}.tps`);
+  const prefillHistory = useMetricsHistoryTail(sparkId, `llm:${llmPort}.prefill`);
+  const cachedPrefillHistory = useMetricsHistoryTail(sparkId, `llm:${llmPort}.prefillCached`);
+  const uncachedPrefillHistory = useMetricsHistoryTail(sparkId, `llm:${llmPort}.prefillUncached`);
+
+  // Full series (~1 h) for running averages over busy (>0) samples only.
+  const genFull = useMetricsHistory(sparkId, `llm:${llmPort}.tps`);
+  const prefillFull = useMetricsHistory(sparkId, `llm:${llmPort}.prefill`);
+  const cachedFull = useMetricsHistory(sparkId, `llm:${llmPort}.prefillCached`);
+  const uncachedFull = useMetricsHistory(sparkId, `llm:${llmPort}.prefillUncached`);
+  const genAvg = useMemo(() => avgPositive(genFull), [genFull]);
+  const prefillAvg = useMemo(() => avgPositive(prefillFull), [prefillFull]);
+  const cachedPrefillAvg = useMemo(() => avgPositive(cachedFull), [cachedFull]);
+  const uncachedPrefillAvg = useMemo(() => avgPositive(uncachedFull), [uncachedFull]);
   const [showSettings, setShowSettings] = useState(false);
   const [portDraft, setPortDraft] = useState(String(llmPort));
   const [apiKeyDraft, setApiKeyDraft] = useState("");
   const [clearApiKey, setClearApiKey] = useState(false);
   const [saving, setSaving] = useState(false);
-  const [saveError, setSaveError] = useState<string | null>(null);
+  const [saveError, setSaveError] = useState<SettingsError | null>(null);
+  const saveErrorText = saveError?.kind === "invalidPort"
+    ? t("llm.settings.invalidPort")
+    : saveError?.kind === "duplicatePort"
+      ? t("llm.settings.duplicatePort", { port: saveError.port })
+      : saveError?.kind === "saveFailed"
+        ? t("llm.settings.saveFailed")
+        : saveError?.kind === "raw" ? saveError.message : null;
   const [engineInfoOpen, setEngineInfoOpen] = useState(false);
-  const [benchOpen, setBenchOpen] = useState(false);
+  const [openBench, setOpenBench] = useState<BenchKind | null>(null);
+  const [remoteTarget, setRemoteTarget] = useState<LlmBenchTarget | null>(null);
+  const launchLocal = useCallback((kind: BenchKind) => {
+    setRemoteTarget(null);
+    setOpenBench(kind);
+  }, []);
+  const launchRemote = useCallback((kind: BenchKind, target: LlmBenchTarget) => {
+    setRemoteTarget(target);
+    setOpenBench(kind);
+  }, []);
   /** Which vLLM metric info tip is open (kvCache | requests | ttftP95 | preempts). */
   const [metricInfoId, setMetricInfoId] = useState<string | null>(null);
   const engineInfoTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -181,7 +427,23 @@ export function LlmPanel({
   }, [clearEngineInfoTimer]);
 
   const generationTps = llm?.generationTps ?? 0;
+  const prefillTps = llm?.prefillTps ?? 0;
+  const isStrata = llm?.backend === "strata";
+  const isTensorFold = llm?.backend === "tensorfold";
+  const isPico = llm?.backend === "pico";
+  const sampledDecode = llm?.generationTpsSource === "probe-sample";
+  const completedPrefill = llm?.prefillTpsSource?.startsWith("completed-") === true;
+  const showPrefillSplit = llm?.cachedPrefillTps != null || llm?.uncachedPrefillTps != null;
+  const cachedPrefillTps = llm?.cachedPrefillTps ?? 0;
+  const uncachedPrefillTps = llm?.uncachedPrefillTps ?? 0;
   const available = llm?.available ?? false;
+  // The endpoint answered but its stats could not be read: show no rate rather than 0.
+  const measured = llm?.measurementValid !== false;
+  // While nothing is flowing, say when the endpoint last served.
+  const idleSince = formatSince(llm?.lastActiveAt);
+  const idleNote = available && measured && isLlmIdle({ generationTps, prefillTps, prefillActive: llm?.prefillActive, decodeActive: llm?.decodeActive })
+    ? idleSince ? t("llm.idleLastServed", { age: idleSince }) : t("llm.idle")
+    : null;
 
   // Keep draft in sync when server pushes a different port (other tab / reload)
   useEffect(() => {
@@ -205,7 +467,7 @@ export function LlmPanel({
 
   const handleSaveSettings = async () => {
     if (parsedPort === null) {
-      setSaveError("Port must be an integer 1–65535");
+      setSaveError({ kind: "invalidPort" });
       return;
     }
     if (!settingsDirty) {
@@ -219,7 +481,7 @@ export function LlmPanel({
         const currentPorts =
           Array.isArray(llmPorts) && llmPorts.length > 0 ? llmPorts : [llmPort];
         if (currentPorts.includes(parsedPort) && parsedPort !== llmPort) {
-          setSaveError(`Port ${parsedPort} is already configured`);
+          setSaveError({ kind: "duplicatePort", port: parsedPort });
           setSaving(false);
           return;
         }
@@ -241,34 +503,127 @@ export function LlmPanel({
       setClearApiKey(false);
       setShowSettings(false);
     } catch (err) {
-      setSaveError(err instanceof Error ? err.message : "Failed to save LLM settings");
+      setSaveError(err instanceof Error ? { kind: "raw", message: err.message } : { kind: "saveFailed" });
     } finally {
       setSaving(false);
     }
   };
 
+  const fmtTps = (n: number) => (n >= 1000 ? Math.round(n).toLocaleString() : n.toFixed(1));
+  const fmtAvg = (n: number) => (n >= 100 ? n.toFixed(0) : n.toFixed(1));
+  const isVllm = llm != null && (llm.backend === "vllm" || llm.backend === "q27" || llm.backend === "radiance" || llm.backend === "flare" || llm.backend === "locals" || llm.backend === "splash" || llm.backend === "ignis" || llm.backend === "infernix");
+  // FreeToken reports KV use, active requests and a TTFT mean in /v1/stats; the tiles below are null-gated.
+  const isFreeToken = llm?.backend === "freetoken";
+  // Pico publishes the two request gauges on /metrics (pico-dgx-ds4 >= the /metrics front end); every
+  // other tile stays null-gated, so a build without counters shows only what it measured.
+  const isPicoCounters = isPico && llm?.requestsRunning != null;
+  const showEngineTiles = isVllm || isFreeToken || isStrata || isPicoCounters;
+  const kvTone =
+    llm?.kvCacheUsage == null
+      ? ""
+      : llm.kvCacheUsage >= 0.8
+        ? "text-danger"
+        : llm.kvCacheUsage >= 0.5
+          ? "text-warning"
+          : "text-success";
+  const contextLabel = llm?.contextLength
+    ? llm.contextLength >= 1000
+      ? t("llm.contextShort", { size: `${Math.round(llm.contextLength / 1024)}k` })
+      : t("llm.contextShort", { size: llm.contextLength })
+    : null;
+  const backend = backendLabel(llm?.backend ?? null);
+
+  const tile = (id: string, label: string, value: string, opts?: { tone?: string; sub?: string; align?: "left" | "right" }) => (
+    <div className="sp-tile" key={id}>
+      <b className={opts?.tone ?? ""}>{value}</b>
+      <MetricInfoTip
+        id={id}
+        label={label}
+        text={metricInfo[id as keyof typeof metricInfo]}
+        openId={metricInfoId}
+        setOpenId={setMetricInfoId}
+        align={opts?.align}
+      />
+      {opts?.sub && <small>{opts.sub}</small>}
+    </div>
+  );
+
+  const kvValue =
+    llm?.kvCacheUsage != null
+      ? `${(llm.kvCacheUsage * 100).toFixed(0)}%`
+      : llm?.kvCacheTokensAvailable != null
+        ? t("llm.kvFree", { tokens: formatKvTokens(llm.kvCacheTokensAvailable) })
+        : llm?.kvCacheTokens != null
+          ? formatKvTokens(llm.kvCacheTokens)
+          : null;
+  const kvSub = [
+    llm?.kvCacheUsage != null && llm?.kvCacheTokensAvailable != null
+      ? t("llm.kvFree", { tokens: formatKvTokens(llm.kvCacheTokensAvailable) })
+      : null,
+    llm?.kvCacheTokens != null ? t("llm.kvPool", { tokens: formatKvTokens(llm.kvCacheTokens) }) : null,
+    llm?.kvCacheMemoryBytes != null ? formatKvBytes(llm.kvCacheMemoryBytes) : null,
+  ]
+    .filter(Boolean)
+    .join(" · ");
+
   return (
     <Panel
-      title="LLM"
+      title={t("llm.title")}
       accent={available}
       icon={<BotIcon />}
-      className={`panel-llm ${className}`}
+      className={`panel-llm ${className ?? ""}`}
+      bodyClassName="sp-stack"
       actions={
-        <div className="flex items-center gap-1.5">
+        <div className="sp-actions">
+          {available && backend && (
+            <>
+              {llm?.via === "ssh-tunnel" && (
+                <Tag title={t("llm.sshHelp")}>
+                  {t("llm.viaSsh")}
+                </Tag>
+              )}
+              <Tag
+                tone="info"
+                title={
+                  llm?.engineVersion
+                    ? t("llm.backendVersion", { backend, version: llm.engineVersion })
+                    : t("llm.backend", { backend })
+                }
+              >
+                {backend} · :{llmPort}
+                {llm?.engineVersion ? ` · v${llm.engineVersion}` : ""}
+              </Tag>
+            </>
+          )}
           {onRemovePort && (
             <button
               type="button"
-              title={`Remove port ${llmPort}`}
+              title={t("llm.removePort", { port: llmPort })}
               onClick={() => onRemovePort(llmPort)}
-              className="flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] text-danger transition-colors hover:bg-danger/10"
+              className="btn btn--sm btn--danger"
             >
               <span aria-hidden>×</span>
-              <span>Remove</span>
+              <span>{t("llm.remove")}</span>
             </button>
           )}
           <button
             type="button"
-            title={showSettings ? "Done" : "LLM settings"}
+            title={t("llm.openServerViewHelp")}
+            onClick={() =>
+              window.dispatchEvent(
+                new CustomEvent("sparkdash:navigate", {
+                  detail: { id: llmServerId(sparkId) },
+                })
+              )
+            }
+            className="btn btn--sm btn--ghost"
+          >
+            <BotIcon />
+            <span>{t("llm.openServerView")}</span>
+          </button>
+          <button
+            type="button"
+            title={showSettings ? t("llm.done") : t("llm.settings.title")}
             onClick={() => {
               if (showSettings) {
                 setPortDraft(String(llmPort));
@@ -279,23 +634,21 @@ export function LlmPanel({
               setShowSettings(!showSettings);
             }}
             disabled={saving}
-            className={`flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] text-muted transition-colors hover:bg-surface-hover disabled:opacity-50 ${
-              showSettings ? "bg-surface-elevated text-text" : ""
-            }`}
+            className={`btn btn--sm btn--ghost ${showSettings ? "is-on" : ""}`}
           >
             <GearIcon />
-            <span>{showSettings ? "Done" : "Settings"}</span>
+            <span>{showSettings ? t("llm.done") : t("llm.settings.open")}</span>
           </button>
         </div>
       }
     >
       {showSettings ? (
-        <div className="space-y-3">
-          <p className="text-[10px] text-muted">
-            HTTP port of the LLM server on this Spark (vLLM / llama.cpp / sglang / ds4 / OpenAI-compatible gateway).
+        <div className="sp-stack">
+          <p className="sp-hint">
+            {t("llm.settings.hint")}
           </p>
-          <label className="block space-y-1">
-            <span className="text-xs text-muted">Port</span>
+          <label className="sp-field">
+            <span className="eyebrow">{t("llm.port")}</span>
             <input
               type="number"
               min={1}
@@ -312,18 +665,53 @@ export function LlmPanel({
                   void handleSaveSettings();
                 }
               }}
-              className="w-full rounded-md border border-border bg-surface-elevated px-3 py-1.5 font-tabular text-sm text-text outline-none focus:border-accent"
+              className="sp-input"
             />
           </label>
-          <label className="block space-y-1">
-            <span className="text-xs text-muted">API key (optional)</span>
+          <div className="sp-btns" role="group" aria-label={t("llm.settings.presetGroup")}>
+            <span className="eyebrow">{t("llm.settings.presets")}</span>
+            <button
+              type="button"
+              title={t("llm.settings.lmStudioPreset")}
+              onClick={() => setPortDraft("1234")}
+              className="btn btn--sm"
+            >
+              LM Studio :1234
+            </button>
+            <button
+              type="button"
+              title={t("llm.settings.ollamaPreset")}
+              onClick={() => setPortDraft("11434")}
+              className="btn btn--sm"
+            >
+              Ollama :11434
+            </button>
+            <button
+              type="button"
+              title={t("llm.settings.tensorfoldPreset")}
+              onClick={() => setPortDraft("8888")}
+              className="btn btn--sm"
+            >
+              TensorFold :8888
+            </button>
+            <button
+              type="button"
+              title={t("llm.settings.infernixPreset")}
+              onClick={() => setPortDraft("8080")}
+              className="btn btn--sm"
+            >
+              Infernix :8080
+            </button>
+          </div>
+          <label className="sp-field">
+            <span className="eyebrow">{t("llm.settings.apiKey")}</span>
             <input
               type="password"
               autoComplete="new-password"
               spellCheck={false}
               value={apiKeyDraft}
               disabled={clearApiKey}
-              placeholder={hasApiKey && !clearApiKey ? "•••••••• (saved — leave blank to keep)" : "Bearer token if required"}
+              placeholder={hasApiKey && !clearApiKey ? t("llm.settings.savedKey") : t("llm.settings.keyPlaceholder")}
               onChange={(e) => {
                 setApiKeyDraft(e.target.value);
                 setClearApiKey(false);
@@ -335,11 +723,11 @@ export function LlmPanel({
                   void handleSaveSettings();
                 }
               }}
-              className="w-full rounded-md border border-border bg-surface-elevated px-3 py-1.5 font-mono text-sm text-text outline-none focus:border-accent disabled:opacity-50"
+              className="sp-input"
             />
           </label>
           {hasApiKey && (
-            <label className="flex cursor-pointer items-center gap-2 text-[11px] text-muted">
+            <label className="sp-check">
               <input
                 type="checkbox"
                 checked={clearApiKey}
@@ -348,16 +736,13 @@ export function LlmPanel({
                   if (e.target.checked) setApiKeyDraft("");
                   setSaveError(null);
                 }}
-                className="h-3.5 w-3.5 accent-[var(--color-accent)]"
               />
-              Clear saved API key
+              {t("llm.settings.clearKey")}
             </label>
           )}
-          {portInvalid && (
-            <p className="text-[10px] text-danger">Enter an integer between 1 and 65535</p>
-          )}
-          {saveError && <p className="text-[10px] text-danger">{saveError}</p>}
-          <div className="flex items-center justify-end gap-2">
+          {portInvalid && <p className="sp-error">{t("llm.settings.portHint")}</p>}
+          {saveError && <p className="sp-error">{saveErrorText}</p>}
+          <div className="sp-btns sp-btns--end">
             <button
               type="button"
               onClick={() => {
@@ -368,105 +753,243 @@ export function LlmPanel({
                 setShowSettings(false);
               }}
               disabled={saving}
-              className="rounded border border-border px-2 py-1 text-[10px] text-muted hover:bg-surface-hover disabled:opacity-50"
+              className="btn btn--sm"
             >
-              Cancel
+              {t("llm.cancel")}
             </button>
             <button
               type="button"
               onClick={() => void handleSaveSettings()}
               disabled={saving || portInvalid || !settingsDirty}
-              className="rounded bg-accent px-2 py-1 text-[10px] font-medium text-white hover:bg-accent-hover disabled:opacity-50"
+              className="btn btn--sm btn--primary"
             >
-              {saving ? "Saving…" : "Save"}
+              {saving ? t("llm.settings.saving") : t("llm.settings.save")}
             </button>
           </div>
         </div>
       ) : !available ? (
-        <div className="space-y-3">
-          <div className="flex flex-wrap items-center gap-2 py-1">
-            {llm?.posture ? (
-              <PostureBadge posture={llm.posture} />
-            ) : (
-              <span className="h-1.5 w-1.5 rounded-full bg-muted" />
-            )}
-            <p className="text-xs text-muted">
+        <div className="sp-stack">
+          <div className="sp-chips">
+            {llm?.posture ? <PostureBadge posture={llm.posture} /> : <span className="sdot sdot--off" />}
+            <p className="sp-muted">
               {llm?.posture?.auth === "protected"
-                ? `${llm.posture.label} on :${llmPort}`
-                : `No model loaded on :${llmPort}`}
+                ? t("llm.protectedPort", { label: llm.posture.label, port: llmPort })
+                : t("llm.noModel", { port: llmPort })}
             </p>
           </div>
-          <div className="border-t border-border pt-3 space-y-2">
-            <button
-              type="button"
-              onClick={() => {
-                const params = new URLSearchParams();
-                if (llmPort) params.set("port", String(llmPort));
-                const q = params.toString() ? `?${params.toString()}` : "";
-                window.open(
-                  `/showcase/${encodeURIComponent(sparkId)}${q}`,
-                  "_blank",
-                  "noopener,noreferrer"
-                );
-              }}
-              className="w-full rounded border border-border bg-surface-elevated px-3 py-1.5 text-xs font-medium text-text transition-colors hover:border-accent hover:bg-accent-soft"
-              title="Open prompt showcase (works offline to view history or prepare a run)"
-            >
-              Showcase
-            </button>
-          </div>
+          <LlmLaunchers
+            sparkId={sparkId}
+            llmPort={llmPort}
+            modelId={llm?.modelId}
+            onLaunch={launchLocal}
+            onRemoteLaunch={launchRemote}
+          />
+          <LlmDailyChart sparkId={sparkId} llmPort={llmPort} />
+          <LlmTokenTotals sparkId={sparkId} llmPort={llmPort} />
         </div>
       ) : (
-        <div className="space-y-3">
-          <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-            <BackendBadge backend={llm?.backend ?? null} />
-            {llm?.posture && <PostureBadge posture={llm.posture} />}
-            {llm?.modelId && (
-              <span
-                className="min-w-0 flex-1 whitespace-normal break-words text-xs leading-snug text-text [overflow-wrap:anywhere]"
-                title={llm.modelId}
-              >
-                {llm.modelId}
-              </span>
+        <div className="sp-stack">
+          <div className="sp-model">
+            <div className="eyebrow">
+              <span>{t("llm.model")}</span>
+              {contextLabel && <span>{contextLabel}</span>}
+            </div>
+            <code title={llm?.modelId ?? undefined}>{llm?.modelId ?? "—"}</code>
+            {llm?.modelPath && llm.modelPath !== llm.modelId && !llm.modelPath.includes("models--") && (
+              <small title={llm.modelPath}>{llm.modelPath}</small>
             )}
-            <span className="shrink-0 font-tabular text-[10px] text-muted">:{llmPort}</span>
           </div>
-          {llm?.modelPath && (
-            <div className="-mt-1.5 truncate text-[10px] text-muted" title={llm.modelPath}>
-              {llm.modelPath}
+
+          <div className="sp-decode">
+            <div
+              className="sp-metric"
+              title={
+                isStrata
+                  ? t("llm.strataDecodeHelp")
+                  : undefined
+              }
+            >
+              <span className="eyebrow">{isTensorFold ? t("llm.decodeAggregate") : t("llm.decode")}</span>
+              <div className="big-num sp-big-lg">
+                {!measured ? (
+                  <span title={llm?.measurementError ?? undefined}>—</span>
+                ) : isStrata && llm?.decodeActive && generationTps <= 0 ? (
+                  <>
+                    <span className="ov-tps__dots" aria-hidden />
+                    <small>{t("llm.decoding")}</small>
+                  </>
+                ) : isPico && llm?.generationTpsSource == null ? (
+                  <span title={t("llm.sampleOffHelp")}>—</span>
+                ) : (
+                  <>
+                    {fmtTps(generationTps)}
+                    <small>tok/s</small>
+                  </>
+                )}
+              </div>
+              <TrendLine data={genHistory} height={44} color="var(--color-accent)" />
+              {genAvg != null && <span className="sp-avg mono">{t("llm.average", { value: fmtAvg(genAvg) })}</span>}
+              {isStrata && llm?.generationTpsSource === "slot-mean" && <span className="sp-avg">{t("llm.activeSlotMean")}</span>}
+              {llm?.generationTpsSource === "dashboard-stream" && (
+                <span className="sp-avg" title={t("llm.dashboardStreamHelp")}>
+                  {t("llm.dashboardStream")}
+                </span>
+              )}
+              {sampledDecode && (
+                <span className="sp-avg" title={t("llm.sampledHelp")}>
+                  {t("llm.sampled")}
+                </span>
+              )}
+              {measured && llm?.perStreamTps != null && (
+                <span
+                  className="sp-avg mono"
+                  title={isTensorFold
+                    ? t("llm.completedDecodeHelp")
+                    : t("llm.perStreamHelp")}
+                >
+                  {isTensorFold ? t("llm.completedDecodeRate", { rate: fmtTps(llm.perStreamTps) }) : t("llm.perStream", { rate: fmtTps(llm.perStreamTps) })}
+                </span>
+              )}
+              {!measured && (
+                <span className="sp-avg" title={t("llm.notMeasuredHelp")}>
+                  {t("llm.notMeasured", { error: llm?.measurementError ?? t("llm.unknown") })}
+                </span>
+              )}
+              {idleNote && (
+                <span className="sp-avg" data-llm-idle>
+                  {idleNote}
+                </span>
+              )}
+            </div>
+            <div
+              className="sp-metric"
+              title={
+                isStrata
+                  ? t("llm.strataPrefillHelp")
+                  : llm?.backend === "tensorfold" && llm.uncachedPrefillTps != null
+                    ? t("llm.tensorfoldPrefillHelp")
+                    : t("llm.prefillHelp")
+              }
+            >
+              <span className="eyebrow">{completedPrefill ? t("llm.prefillCompleted") : t("llm.prefill")}</span>
+              <div className="big-num sp-big-lg">
+                {!measured ? (
+                  <span title={llm?.measurementError ?? undefined}>—</span>
+                ) : llm?.prefillActive && prefillTps <= 0 ? (
+                  <>
+                    <span className="ov-tps__dots" aria-hidden />
+                    <small title={isStrata ? t("llm.strataPrefillingHelp") : t("llm.prefillingHelp")}>{t("llm.prefilling")}</small>
+                  </>
+                ) : (isTensorFold || isPico) && prefillTps <= 0 && !completedPrefill ? (
+                  <span title={t("llm.prefillNotMeasuredHelp")}>—</span>
+                ) : (
+                  <>
+                    {fmtTps(prefillTps)}
+                    <small>tok/s</small>
+                  </>
+                )}
+              </div>
+              <TrendLine data={prefillHistory} height={44} color="var(--color-info)" />
+              {prefillAvg != null && <span className="sp-avg mono">{t("llm.average", { value: fmtAvg(prefillAvg) })}</span>}
+              {isStrata && prefillTps > 0 && <span className="sp-avg">{t("llm.lastReportedMean")}</span>}
+              {(isTensorFold || isPico) && !completedPrefill && prefillTps <= 0 && !llm?.prefillActive && (
+                <span className="sp-avg">{t("llm.notMeasuredLive")}</span>
+              )}
+              {measured && completedPrefill && (
+                <span className="sp-avg" title={t("llm.completedPrefillHelp")}>
+                  {llm?.prefillTpsSource === "completed-split"
+                    ? t("llm.completedPrefillSplit")
+                    : t("llm.effectiveIncludesCached")}
+                </span>
+              )}
+            </div>
+          </div>
+          {showPrefillSplit && (
+            <div className="sp-decode sp-decode--split">
+              <div
+                className="sp-metric"
+                title={t("llm.cachedPrefillHelp")}
+              >
+                <span className="eyebrow">{t("llm.cachedPrefill")}</span>
+                <div className="big-num sp-big-md">
+                  {fmtTps(cachedPrefillTps)}
+                  <small>tok/s</small>
+                </div>
+                <TrendLine data={cachedPrefillHistory} height={30} color="var(--color-muted)" />
+                {cachedPrefillAvg != null && <span className="sp-avg mono">{t("llm.average", { value: fmtAvg(cachedPrefillAvg) })}</span>}
+              </div>
+              <div
+                className="sp-metric"
+                title={t("llm.uncachedPrefillHelp")}
+              >
+                <span className="eyebrow">{t("llm.uncachedPrefill")}</span>
+                <div className="big-num sp-big-md">
+                  {fmtTps(uncachedPrefillTps)}
+                  <small>tok/s</small>
+                </div>
+                <TrendLine data={uncachedPrefillHistory} height={30} color="var(--color-violet)" />
+                {uncachedPrefillAvg != null && <span className="sp-avg mono">{t("llm.average", { value: fmtAvg(uncachedPrefillAvg) })}</span>}
+              </div>
             </div>
           )}
 
-          <div className="flex items-center justify-between">
-            <span className="text-xs text-muted">Generation tok/s</span>
-            <div className="flex items-center gap-2">
-              <Sparkline data={genHistory} color="var(--color-accent)" height={24} />
-              <span className="font-tabular text-sm font-semibold text-accent">
-                {generationTps.toFixed(1)}
-              </span>
-            </div>
-          </div>
+          {/* TensorFold reports the shared pool and the snapshot store itself; its per-stream KV ratio
+              never stands in for pool occupancy, so it has no kvCache tile below. */}
+          {llm?.backend === "tensorfold" && available && <LlmCachePanel llm={llm} />}
 
-          <div className="grid grid-cols-4 gap-2 border-t border-border pt-3">
-            <div className="space-y-0.5">
-              <div className="text-[10px] uppercase tracking-wide text-muted">Slots</div>
-              <div className="font-tabular text-sm text-text">
+          <div className="sp-tiles">
+            {showEngineTiles && kvValue != null && tile("kvCache", t("llm.tiles.kvCache"), kvValue, { tone: kvTone, sub: kvSub || undefined })}
+            {showEngineTiles &&
+              llm?.requestsRunning != null &&
+              tile(
+                "requests",
+                t("llm.tiles.requests"),
+                `${Math.round(llm.requestsRunning)} / ${llm.requestsWaiting != null ? Math.round(llm.requestsWaiting) : "—"}`,
+                { align: "right" }
+              )}
+            {isFreeToken && llm?.ttftSeconds != null && tile("ttftMean", t("llm.tiles.ttftMean"), `${Math.round(llm.ttftSeconds * 1000)} ms`)}
+            {showEngineTiles && llm?.ttftP95Seconds != null && tile("ttftP95", t("llm.tiles.ttftP95"), `${Math.round(llm.ttftP95Seconds * 1000)} ms`)}
+            {showEngineTiles &&
+              llm?.preemptionsTotal != null &&
+              tile("preempts", t("llm.tiles.preempts"), Math.round(llm.preemptionsTotal).toLocaleString(), { align: "right" })}
+            {showEngineTiles &&
+              llm?.prefixCacheHitRate != null &&
+              tile("prefixCache", t("llm.tiles.prefixCache"), `${(llm.prefixCacheHitRate * 100).toFixed(0)}%`)}
+            {showEngineTiles && llm?.e2eP95Seconds != null && tile("e2eP95", t("llm.tiles.e2eP95"), `${llm.e2eP95Seconds.toFixed(2)}s`, { align: "right" })}
+            {showEngineTiles && llm?.itlP95Seconds != null && tile("itlP95", t("llm.tiles.itlP95"), `${Math.round(llm.itlP95Seconds * 1000)} ms`)}
+            {showEngineTiles &&
+              llm?.mtpAcceptanceRate != null &&
+              tile("mtpAccept", t("llm.tiles.mtpAccept"), llm.mtpAcceptanceRate.toFixed(2), { align: "right" })}
+            <div className="sp-tile">
+              <b>
                 {(llm?.slotsTotal ?? 0) > 0
-                  ? `${llm?.slotsActive ?? 0} / ${llm?.slotsTotal ?? 0}`
+                  ? `${llm?.slotsActive ?? "?"} / ${llm?.slotsTotal ?? 0}`
                   : (llm?.slotsActive ?? 0) > 0
-                    ? `${llm?.slotsActive} running`
+                    ? t("llm.slotsRunning", { count: llm?.slotsActive ?? 0 })
                     : "—"}
-              </div>
+              </b>
+              <span>{t("llm.slots")}</span>
             </div>
-            <div className="space-y-0.5">
-              <div className="text-[10px] uppercase tracking-wide text-muted">Context</div>
-              <div className="font-tabular text-sm text-text">
-                {llm?.contextLength ? llm.contextLength.toLocaleString() : "—"}
-              </div>
+            <div className="sp-tile">
+              <b>{llm?.contextLength ? llm.contextLength.toLocaleString() : "—"}</b>
+              <span>{t("llm.context")}</span>
             </div>
-            <div className="space-y-0.5">
-              <div className="flex items-center gap-1 text-[10px] uppercase tracking-wide text-muted">
-                <span>Engine</span>
+            <div className="sp-tile">
+              {(() => {
+                const engine = engineStateLabel(llm, {
+                  active: t("llm.engine.active"),
+                  sleeping: t("llm.engine.sleeping"),
+                  unreported: t("llm.engine.unreported"),
+                  unreportedHelp: t("llm.engine.unreportedHelp"),
+                });
+                return (
+                  <b className={engine.muted ? "text-muted" : undefined} title={engine.title}>
+                    {engine.text}
+                  </b>
+                );
+              })()}
+              <div className="sp-tile__label">
+                <span>{t("llm.engine.title")}</span>
                 <button
                   type="button"
                   onClick={() => {
@@ -478,216 +1001,95 @@ export function LlmPanel({
                   onMouseEnter={clearEngineInfoTimer}
                   onMouseLeave={startEngineInfoTimer}
                   className="relative cursor-pointer opacity-60 hover:opacity-100"
-                  aria-label="Engine state info"
+                  aria-label={t("llm.engine.info")}
                 >
-                  <svg
-                    width="10"
-                    height="10"
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    stroke="currentColor"
-                    strokeWidth="2"
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                  >
-                    <circle cx="12" cy="12" r="10" />
-                    <path d="M12 16v-4" />
-                    <path d="M12 8h.01" />
-                  </svg>
+                  <InfoIcon className="h-2.5 w-2.5" />
                   {engineInfoOpen && (
                     <div
                       onMouseEnter={clearEngineInfoTimer}
                       onMouseLeave={startEngineInfoTimer}
-                      className="absolute left-0 top-full z-10 mt-1 w-56 rounded-md border border-border bg-surface-elevated px-3 py-2 text-left text-[11px] font-normal normal-case text-text shadow-lg"
+                      className="absolute left-0 top-full z-10 mt-1 w-56 rounded-xl border border-border-strong bg-surface-elevated px-3 py-2 text-left text-[11px] font-normal normal-case text-text shadow-lg"
                     >
-                      Active = processing or ready for requests. Sleeping = idle, GPU memory freed until next request.
+                      {t("llm.engine.help")}
                     </div>
                   )}
                 </button>
               </div>
-              <div className="font-tabular text-sm text-text">
-                {llm?.gpuMemoryUtilization != null
-                  ? llm.gpuMemoryUtilization === 0
-                    ? "Sleeping"
-                    : "Active"
-                  : "—"}
-              </div>
             </div>
-            <div className="space-y-0.5">
-              <div className="text-[10px] uppercase tracking-wide text-muted">Total Generated</div>
-              <div className="font-tabular text-sm text-text">
-                {llm && llm.totalOutputTokens > 0
-                  ? llm.totalOutputTokens.toLocaleString()
-                  : "—"}
-              </div>
+            <div
+              className="sp-tile"
+              title={
+                llm?.totalOutputTokens != null && llm.totalOutputTokens > 0
+                  ? t("llm.engineGeneratedWithCount", { value: llm.totalOutputTokens.toLocaleString(), help: t("llm.engineGeneratedHelp") })
+                  : t("llm.engineGeneratedHelp")
+              }
+            >
+              <b>{llm && llm.totalOutputTokens > 0 ? formatTokensCompact(llm.totalOutputTokens) : "—"}</b>
+              <span>{t("llm.engineGenerated")}</span>
             </div>
           </div>
 
-          {llm?.backend === "vllm" && (
-            <div className="grid grid-cols-2 gap-2 border-t border-border pt-3 sm:grid-cols-4">
-              <div className="space-y-0.5">
-                <MetricInfoTip
-                  id="kvCache"
-                  label="KV Cache"
-                  text={VLLM_METRIC_INFO.kvCache}
-                  openId={metricInfoId}
-                  setOpenId={setMetricInfoId}
-                />
-                <div
-                  className={`font-tabular text-sm ${
-                    llm.kvCacheUsage == null
-                      ? "text-text"
-                      : llm.kvCacheUsage >= 0.8
-                        ? "text-danger"
-                        : llm.kvCacheUsage >= 0.5
-                          ? "text-warning"
-                          : "text-success"
-                  }`}
-                >
-                  {llm.kvCacheUsage != null
-                    ? `${(llm.kvCacheUsage * 100).toFixed(1)}%`
-                    : "—"}
-                </div>
-              </div>
-              <div className="space-y-0.5">
-                <MetricInfoTip
-                  id="requests"
-                  label="Requests"
-                  text={VLLM_METRIC_INFO.requests}
-                  openId={metricInfoId}
-                  setOpenId={setMetricInfoId}
-                  align="right"
-                />
-                <div className="font-tabular text-sm text-text">
-                  {llm.requestsRunning != null && llm.requestsWaiting != null
-                    ? `${Math.round(llm.requestsRunning)} run / ${Math.round(llm.requestsWaiting)} wait`
-                    : "—"}
-                </div>
-              </div>
-              <div className="space-y-0.5">
-                <MetricInfoTip
-                  id="ttftP95"
-                  label="TTFT p95"
-                  text={VLLM_METRIC_INFO.ttftP95}
-                  openId={metricInfoId}
-                  setOpenId={setMetricInfoId}
-                />
-                <div className="font-tabular text-sm text-text">
-                  {llm.ttftP95Seconds != null ? `${llm.ttftP95Seconds.toFixed(3)}s` : "—"}
-                </div>
-              </div>
-              <div className="space-y-0.5">
-                <MetricInfoTip
-                  id="preempts"
-                  label="Preempts"
-                  text={VLLM_METRIC_INFO.preempts}
-                  openId={metricInfoId}
-                  setOpenId={setMetricInfoId}
-                  align="right"
-                />
-                <div className="font-tabular text-sm text-text">
-                  {llm.preemptionsTotal != null
-                    ? Math.round(llm.preemptionsTotal).toLocaleString()
-                    : "—"}
-                </div>
-              </div>
+          <LlmLaunchers
+            sparkId={sparkId}
+            llmPort={llmPort}
+            modelId={llm?.modelId}
+            onLaunch={launchLocal}
+            onRemoteLaunch={launchRemote}
+          />
+          {llm?.posture && (
+            <div className="sp-chips">
+              <PostureBadge posture={llm.posture} />
             </div>
           )}
-
-          {llm?.backend === "vllm" && (
-            <div className="grid grid-cols-2 gap-2 border-t border-border pt-3 sm:grid-cols-4">
-              <div className="space-y-0.5">
-                <MetricInfoTip
-                  id="prefixCache"
-                  label="Prefix Cache"
-                  text={VLLM_METRIC_INFO.prefixCache}
-                  openId={metricInfoId}
-                  setOpenId={setMetricInfoId}
-                />
-                <div className="font-tabular text-sm text-text">
-                  {llm.prefixCacheHitRate != null
-                    ? `${(llm.prefixCacheHitRate * 100).toFixed(1)}%`
-                    : "—"}
-                </div>
-              </div>
-              <div className="space-y-0.5">
-                <MetricInfoTip
-                  id="e2eP95"
-                  label="E2E p95"
-                  text={VLLM_METRIC_INFO.e2eP95}
-                  openId={metricInfoId}
-                  setOpenId={setMetricInfoId}
-                  align="right"
-                />
-                <div className="font-tabular text-sm text-text">
-                  {llm.e2eP95Seconds != null ? `${llm.e2eP95Seconds.toFixed(3)}s` : "—"}
-                </div>
-              </div>
-              <div className="space-y-0.5">
-                <MetricInfoTip
-                  id="itlP95"
-                  label="ITL p95"
-                  text={VLLM_METRIC_INFO.itlP95}
-                  openId={metricInfoId}
-                  setOpenId={setMetricInfoId}
-                />
-                <div className="font-tabular text-sm text-text">
-                  {llm.itlP95Seconds != null ? `${llm.itlP95Seconds.toFixed(3)}s` : "—"}
-                </div>
-              </div>
-              <div className="space-y-0.5">
-                <MetricInfoTip
-                  id="mtpAccept"
-                  label="MTP Accept"
-                  text={VLLM_METRIC_INFO.mtpAccept}
-                  openId={metricInfoId}
-                  setOpenId={setMetricInfoId}
-                  align="right"
-                />
-                <div className="font-tabular text-sm text-text">
-                  {llm.mtpAcceptanceRate != null
-                    ? `${(llm.mtpAcceptanceRate * 100).toFixed(1)}%`
-                    : "—"}
-                </div>
-              </div>
-            </div>
-          )}
-
-          <div className="border-t border-border pt-3 space-y-2">
-            <button
-              type="button"
-              onClick={() => setBenchOpen(true)}
-              className="w-full rounded border border-border bg-surface-elevated px-3 py-1.5 text-xs font-medium text-text transition-colors hover:border-accent hover:bg-accent-soft"
-            >
-              Run decode benchmark
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                const params = new URLSearchParams();
-                if (llmPort) params.set("port", String(llmPort));
-                if (llm?.modelId) params.set("model", llm.modelId);
-                const q = params.toString() ? `?${params.toString()}` : "";
-                window.open(
-                  `/showcase/${encodeURIComponent(sparkId)}${q}`,
-                  "_blank",
-                  "noopener,noreferrer"
-                );
-              }}
-              className="w-full rounded border border-border bg-surface-elevated px-3 py-1.5 text-xs font-medium text-text transition-colors hover:border-accent hover:bg-accent-soft"
-            >
-              Showcase
-            </button>
-          </div>
+          <LlmDailyChart sparkId={sparkId} llmPort={llmPort} />
+          <LlmTrendChart sparkId={sparkId} llmPort={llmPort} />
+          <LlmTokenTotals sparkId={sparkId} llmPort={llmPort} />
         </div>
       )}
 
+      <ConversationList conversations={conversations} onAddHarness={onAddHarness} />
+
       <BenchmarkDialog
-        open={benchOpen}
-        onClose={() => setBenchOpen(false)}
+        open={openBench === "decode"}
+        onClose={() => setOpenBench(null)}
+        onSwitchBench={setOpenBench}
         sparkId={sparkId}
         llmPort={llmPort}
-        modelId={llm?.modelId ?? null}
+        modelId={remoteTarget ? null : llm?.modelId ?? null}
+        models={remoteTarget || (available && llm?.backend === "llama.cpp") ? undefined : llm?.models}
+        remoteTarget={remoteTarget}
+        shareImage={shareImage}
+        sparkName={sparkName ?? null}
+        engine={remoteTarget ? null : llm?.backend ?? null}
+        posture={remoteTarget ? null : llm?.posture ?? null}
+        liveTps={remoteTarget ? null : measuredGenerationTps(llm)}
+      />
+      <PrefillBenchDialog
+        open={openBench === "prefill"}
+        onClose={() => setOpenBench(null)}
+        onSwitchBench={setOpenBench}
+        sparkId={sparkId}
+        llmPort={llmPort}
+        modelId={remoteTarget ? null : llm?.modelId ?? null}
+        contextLength={remoteTarget ? null : llm?.contextLength ?? null}
+        remoteTarget={remoteTarget}
+        shareImage={shareImage}
+        sparkName={sparkName ?? null}
+        engine={remoteTarget ? null : llm?.backend ?? null}
+        posture={remoteTarget ? null : llm?.posture ?? null}
+      />
+      <QualityBenchDialog
+        open={openBench === "quality"}
+        onClose={() => setOpenBench(null)}
+        onSwitchBench={setOpenBench}
+        sparkId={sparkId}
+        llmPort={llmPort}
+        modelId={remoteTarget ? null : llm?.modelId ?? null}
+        contextLength={remoteTarget ? null : llm?.contextLength ?? null}
+        remoteTarget={remoteTarget}
+        sparkName={sparkName ?? null}
+        engine={remoteTarget ? null : llm?.backend ?? null}
+        posture={remoteTarget ? null : llm?.posture ?? null}
       />
     </Panel>
   );
