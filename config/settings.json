@@ -4,5 +4,6 @@
   "autoHideOffline": false,
   "temperatureUnit": "celsius",
   "benchDebugTraces": false,
-  "density": "comfortable"
+  "density": "comfortable",
+  "gatewayOnDemand": false
 }

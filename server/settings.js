@@ -51,6 +51,13 @@ const DEFAULTS = Object.freeze({
    * Off by default: when off the path answers 404.
    */
   prometheusExport: false,
+  /**
+   * llama-swap loads any catalog model a client asks for, evicting what is
+   * serving (on by default). Off: the generated gateway config advertises only
+   * the composer's assignment, so models change only through a composer Apply.
+   * Takes effect on the next Apply, which regenerates the config.
+   */
+  gatewayOnDemand: true,
 });
 
 const POLL_INTERVAL_MIN_MS = 500;
@@ -98,6 +105,7 @@ function _clampSettings(settings) {
       : DEFAULTS.energyCurrency;
   s.showVramBreakdown = Boolean(s.showVramBreakdown);
   s.prometheusExport = Boolean(s.prometheusExport);
+  s.gatewayOnDemand = Boolean(s.gatewayOnDemand);
   // Ensure temperatureUnit is valid
   if (s.temperatureUnit !== "celsius" && s.temperatureUnit !== "fahrenheit") {
     s.temperatureUnit = DEFAULTS.temperatureUnit;
