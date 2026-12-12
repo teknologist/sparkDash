@@ -139,6 +139,93 @@
       ]
     },
     {
+      "id": "glm-5.3-flash-1104",
+      "name": "GLM-5.3 Flash 1104 (dual)",
+      "description": "GLM-5.3-Flash EXL3 4bpw on TensorFold (1104 recipe) · spark1 head + spark2 worker (TP=2 over CX7, DFlash2 drafts, 1M ctx)",
+      "sparks": [
+        "spark1",
+        "spark2"
+      ],
+      "startParallel": false,
+      "detect": {
+        "localContainers": [
+          "glm53-spark"
+        ]
+      },
+      "components": [
+        {
+          "id": "glm-5.3-flash-1104",
+          "target": "local",
+          "start": {
+            "cmd": "/home/eric/deploy/glm53-1104/start.sh",
+            "args": []
+          },
+          "stop": {
+            "cmd": "/home/eric/deploy/glm53-1104/stop.sh",
+            "args": []
+          },
+          "status": {
+            "cmd": "bash",
+            "args": [
+              "-lc",
+              "curl -fsS --max-time 4 http://127.0.0.1:8888/health >/dev/null 2>&1 && echo up || echo down"
+            ]
+          },
+          "startTimeoutMs": 1800000,
+          "ready": [
+            {
+              "host": "127.0.0.1",
+              "port": 8888,
+              "servedModel": "GLM-5.3-Flash"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "glm-5.3-flash-1210",
+      "name": "GLM-5.3 Flash 1210 (single)",
+      "description": "GLM-5.3-Flash EXL3 2.5bpw on TensorFold (1210 recipe) · spark1 only, takes the whole node (TP=1, DFlash2 drafts, 768K ctx)",
+      "sparks": [
+        "spark1"
+      ],
+      "startParallel": false,
+      "detect": {
+        "localContainers": [
+          "glm53-1210"
+        ]
+      },
+      "components": [
+        {
+          "id": "glm-5.3-flash-1210",
+          "target": "local",
+          "start": {
+            "cmd": "/home/eric/deploy/glm53-1210/start.sh",
+            "args": []
+          },
+          "stop": {
+            "cmd": "/home/eric/deploy/glm53-1210/stop.sh",
+            "args": []
+          },
+          "status": {
+            "cmd": "bash",
+            "args": [
+              "-lc",
+              "curl -fsS --max-time 4 http://127.0.0.1:8889/health >/dev/null 2>&1 && echo up || echo down"
+            ]
+          },
+          "startTimeoutMs": 2700000,
+          "ready": [
+            {
+              "host": "127.0.0.1",
+              "port": 8889,
+              "servedModel": "GLM-5.3-Flash"
+            }
+          ]
+        }
+      ]
+    },
+    {
       "id": "deepseek-v4-0731-solo",
       "name": "DeepSeek V4 Flash 0731 (SparkInfer 1-node)",
       "description": "DeepSeek-V4-Flash-0731 EXL3 3.0bpw (REAP-K216) single-node on spark1 (vLLM + SparkInfer, DSpark K5, 340k ctx @ util 0.93) - takes the whole node",
