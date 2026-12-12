@@ -10,14 +10,37 @@
  *
  * @param {import('./ModelCatalog.js').ModelCatalog} catalog
  * @param {Record<string,string[]>} assignment  { nodeId: [modelId,...] }
+ * @param {{onDemand?: boolean}} [opts]  onDemand=false advertises only the
+ *   assigned bricks, so the composer is the only way to change models
  * @returns {string} YAML
  */
+import fs from "node:fs";
 import { allocateNode } from "./nodeAlloc.js";
+
+/**
+ * Write the llama-swap config only when its content changed. llama-swap runs
+ * with -watch-config, so any write — even of identical bytes — triggers a
+ * reload that stops every running model.
+ * @param {string} file
+ * @param {string} content
+ * @returns {boolean} true when the file was written
+ */
+export function writeConfigIfChanged(file, content) {
+  let current = null;
+  try {
+    current = fs.readFileSync(file, "utf8");
+  } catch {
+    /* missing: write it */
+  }
+  if (current === content) return false;
+  fs.writeFileSync(file, content);
+  return true;
+}
 
 /** Modalities llama-swap's capabilities.in/out accept. */
 const LLAMA_SWAP_MODALITIES = new Set(["text", "audio", "image"]);
 
-export function generateLlamaSwapConfig(catalog, assignment) {
+export function generateLlamaSwapConfig(catalog, assignment, { onDemand = true } = {}) {
   // Per-model gpu-util. Apply used to inject this as env at spawn time, but when
   // llama-swap starts a model on demand there is no Apply in the loop — so the
   // value has to live in the generated command. Assigned models get the
@@ -35,12 +58,31 @@ export function generateLlamaSwapConfig(catalog, assignment) {
   // to ask for any model and have llama-swap load it. The assignment no longer
   // decides visibility — it only decides WHERE a model that can run on either
   // node is routed. Unassigned models simply start cold on first request.
+  //
+  // With onDemand=false (settings.gatewayOnDemand) that front door is closed:
+  // only assigned bricks are advertised, so a client asking for any other model
+  // gets "model not found" instead of evicting what is serving. Models then
+  // change only when someone Applies a new assignment in the composer.
   const placedOn = {};
   for (const node of Object.keys(assignment || {})) {
     for (const id of assignment[node] || []) if (!placedOn[id]) placedOn[id] = node;
   }
+  // Interchangeable recipes of one model (e.g. GLM 1104 dual and 1210 single)
+  // serve the same name so clients never notice which one runs. A gateway
+  // can advertise a name only once: the assigned brick wins, else the first
+  // in catalog order.
+  const servedOf = (model, node) =>
+    model.launch?.[node]?.ready?.servedModel || model.servedModel || model.id;
+  const placedNames = new Set(
+    Object.entries(placedOn).map(([id, node]) => {
+      const m = catalog.models.find((x) => x.id === id);
+      return m ? servedOf(m, m.placement === "dual" ? Object.keys(m.launch || {})[0] : node) : id;
+    })
+  );
+  const seenNames = new Set();
   const bricks = [];
   for (const model of catalog.models) {
+    if (!onDemand && !placedOn[model.id]) continue;
     const eligible = Array.isArray(model.nodes) ? model.nodes : Object.keys(model.launch || {});
     // dual bricks always launch from their head node; others honour the
     // assignment when present, else fall back to their first eligible node.
@@ -56,6 +98,9 @@ export function generateLlamaSwapConfig(catalog, assignment) {
     // them; advertising one would hand clients a model that 404s. The composer
     // starts them directly instead — see ComposerManager's directUnits.
     if (model.gateway === false) continue;
+    const name = servedOf(model, launchNode);
+    if (seenNames.has(name) || (!placedOn[model.id] && placedNames.has(name))) continue;
+    seenNames.add(name);
     bricks.push({ model, node: launchNode, launchNode, spec, ready });
   }
 
@@ -95,9 +140,23 @@ export function generateLlamaSwapConfig(catalog, assignment) {
 
   const exclusiveMembers = [];   // whole-node models (dual / node-hogging)
   const sharedMembers = [];      // models that can co-reside
+  const priorities = [];         // [served, swapPriority] — catalog `swapPriority`
+  // The composer verified the assigned bricks fit together. When that set holds
+  // a whole-node model beside others (GLM on spark1 + Inkling on spark2), giving
+  // each its own exclusive group would make llama-swap stop one (cmdStop =
+  // stop.sh) whenever the other is requested — so they share one group instead.
+  const isWhole = (m, node) =>
+    m.placement === "dual" || Number(m.weightGB) > (catalog.nodeBudgetGB(node) || 113) * 0.75;
+  const placedBricks = bricks.filter((b) => placedOn[b.model.id]);
+  const composedSet =
+    placedBricks.length > 1 && placedBricks.some((b) => isWhole(b.model, b.launchNode));
+  const composedMembers = [];
 
   for (const b of bricks) {
     const served = b.ready.servedModel || b.model.servedModel || b.model.id;
+    if (Number.isInteger(b.model.swapPriority) && b.model.swapPriority !== 0) {
+      priorities.push([served, b.model.swapPriority]);
+    }
     const host = b.ready.host || "127.0.0.1";
     const port = b.ready.port;
     const base = `http://${host}:${port}`;
@@ -150,15 +209,17 @@ export function generateLlamaSwapConfig(catalog, assignment) {
 
     lines.push(`  "${served}":`);
     lines.push(`    cmd: bash -c '${guard} || { ${memGuard}${startCmd}; }; ${keeper}'`);
-    // A REAL cmdStop is required for on-demand swapping: llama-swap must be able
-    // to evict the loaded model before starting the requested one. Note the
-    // consequence — llama-swap also runs cmdStop for every loaded model when it
-    // reloads this file, and the composer rewrites it on every Apply, so an
-    // Apply unloads what is running. That is coherent in an on-demand fleet
-    // (the next request reloads), but it is why this was previously a no-op.
-    // Wrapped in `bash -c` because llama-swap execs without a shell, so a bare
-    // `VAR=x cmd` form would fail with "executable file not found".
-    lines.push(`    cmdStop: bash -c '${stopCmd || "true"}'`);
+    // llama-swap runs cmdStop for every loaded model whenever it reloads this
+    // file, and any Apply that changes it (e.g. adding a model to spark2) would
+    // then stop models on the other nodes too. An ASSIGNED brick's lifecycle is
+    // the composer's — it stops what leaves the assignment itself — so it gets
+    // no cmdStop: llama-swap just SIGTERMs its keeper, the recipe keeps
+    // serving, and the cmd's idempotency guard re-adopts it on the next load.
+    // Unassigned on-demand bricks keep a REAL cmdStop so llama-swap can evict
+    // them before starting another. Wrapped in `bash -c` because llama-swap
+    // execs without a shell, so a bare `VAR=x cmd` form would fail with
+    // "executable file not found".
+    if (!placedOn[b.model.id]) lines.push(`    cmdStop: bash -c '${stopCmd || "true"}'`);
     lines.push(`    proxy: "${base}"`);
     lines.push("    checkEndpoint: /v1/models");
 
@@ -195,10 +256,12 @@ export function generateLlamaSwapConfig(catalog, assignment) {
     // Whole-node models (dual TP=2, or a single brick whose floor claims most of
     // the budget) conflict with everything, so each gets its own exclusive group.
     // Everything else shares one co-resident group.
-    const budget = catalog.nodeBudgetGB(b.launchNode) || 113;
-    const wholeNode =
-      b.model.placement === "dual" || Number(b.model.weightGB) > budget * 0.75;
-    if (wholeNode) exclusiveMembers.push(served);
+    const wholeNode = isWhole(b.model, b.launchNode);
+    if (composedSet) {
+      if (placedOn[b.model.id]) composedMembers.push(served);
+      else if (wholeNode) exclusiveMembers.push(served);
+      else sharedMembers.push(served);
+    } else if (wholeNode) exclusiveMembers.push(served);
     else sharedMembers.push(served);
   }
 
@@ -217,6 +280,13 @@ export function generateLlamaSwapConfig(catalog, assignment) {
     lines.push("    members:");
     lines.push(`      - "${served}"`);
   }
+  if (composedMembers.length) {
+    lines.push('  "composed":');
+    lines.push("    swap: false");
+    lines.push("    exclusive: true");
+    lines.push("    members:");
+    for (const m of composedMembers) lines.push(`      - "${m}"`);
+  }
   if (sharedMembers.length) {
     lines.push('  "co-resident":');
     lines.push("    swap: false");
@@ -225,6 +295,18 @@ export function generateLlamaSwapConfig(catalog, assignment) {
     for (const m of sharedMembers) lines.push(`      - "${m}"`);
   }
   lines.push("");
+
+  // Queue order when requests wait on a swap: higher priority is served first.
+  // It only reorders the waiting queue — a running model is still evicted once idle.
+  if (priorities.length) {
+    lines.push("routing:");
+    lines.push("  scheduler:");
+    lines.push("    settings:");
+    lines.push("      fifo:");
+    lines.push("        priority:");
+    for (const [served, p] of priorities) lines.push(`          "${served}": ${p}`);
+    lines.push("");
+  }
 
   return lines.join("\n");
 }

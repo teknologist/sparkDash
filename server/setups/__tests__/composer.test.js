@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import assert from "node:assert/strict";
 import { validateAssignment, ComposerManager } from "../ComposerManager.js";
-import { generateLlamaSwapConfig } from "../llamaSwapGen.js";
+import { generateLlamaSwapConfig, writeConfigIfChanged } from "../llamaSwapGen.js";
 import { ModelCatalog } from "../ModelCatalog.js";
 import { ModelStats } from "../ModelStats.js";
 
@@ -130,6 +130,101 @@ test("generated llama-swap config routes bricks to their nodes", () => {
     );
   }
   assert.match(yaml, /groups:/);
+});
+
+test("with onDemand off, only the assigned bricks are advertised", () => {
+  // The composer must be the only way to change models: a client asking the
+  // gateway for an unassigned model has to be refused, not served by evicting
+  // the model that was applied. On-demand (the default) keeps every brick.
+  const cat = new ModelCatalog();
+  const m1 = gatewayBrickOn(cat, "spark1");
+  assert.ok(m1, "catalog needs a gateway brick runnable on spark1");
+  // Same launch-node rule as the generator for an unassigned brick.
+  const servedOf = (m) => {
+    const eligible = Array.isArray(m.nodes) ? m.nodes : Object.keys(m.launch || {});
+    const node = m.placement === "dual" ? Object.keys(m.launch || {})[0] : eligible[0];
+    return m.launch?.[node]?.ready?.servedModel || m.servedModel || m.id;
+  };
+  const others = cat.models.filter(
+    (m) => m.id !== m1.id && m.gateway !== false && servedOf(m) !== servedOf(m1)
+  );
+  assert.ok(others.length, "catalog needs a second gateway brick");
+
+  const pinned = generateLlamaSwapConfig(cat, { spark1: [m1.id] }, { onDemand: false });
+  assert.match(pinned, new RegExp(`"${reEsc(servedOf(m1))}":`), "the assigned brick stays advertised");
+  for (const m of others) {
+    assert.doesNotMatch(pinned, new RegExp(`^  "${reEsc(servedOf(m))}":`, "m"), `${m.id} must not be loadable on demand`);
+  }
+
+  const onDemand = generateLlamaSwapConfig(cat, { spark1: [m1.id] });
+  assert.ok(
+    others.some((m) => new RegExp(`^  "${reEsc(servedOf(m))}":`, "m").test(onDemand)),
+    "by default unassigned bricks remain loadable on demand"
+  );
+});
+
+test("two recipes serving one model name are advertised once, routed to the assigned one", () => {
+  // GLM 1104 (dual) and 1210 (single) both serve "GLM-5.3-Flash" so clients
+  // never change; a duplicate YAML key would break llama-swap, and routing the
+  // name to the unassigned recipe would load the wrong one.
+  const mk = (id, placement, port) => ({
+    id, placement, nodes: ["spark1", "spark2"], servedModel: "Same-Model", port, weightGB: 100,
+    launch: {
+      spark1: { target: "local", start: { cmd: `/x/${id}/start.sh` }, stop: { cmd: `/x/${id}/stop.sh` },
+        ready: { host: "127.0.0.1", port, servedModel: "Same-Model" } },
+    },
+  });
+  const cat = {
+    models: [mk("dual-recipe", "dual", 8888), mk("single-recipe", "single", 8889)],
+    getModel: (id) => cat.models.find((m) => m.id === id) || null,
+    nodeBudgetGB: () => 113,
+    nodeCapacityGB: () => 121,
+    reserveGB: () => 8,
+  };
+  const count = (y) => (y.match(/^ {2}"Same-Model":/gm) || []).length;
+
+  const assigned = generateLlamaSwapConfig(cat, { spark1: ["single-recipe"] });
+  assert.equal(count(assigned), 1);
+  assert.match(assigned, /proxy: "http:\/\/127\.0\.0\.1:8889"/);
+  assert.doesNotMatch(assigned, /:8888"/);
+
+  const idle = generateLlamaSwapConfig(cat, {});
+  assert.equal(count(idle), 1);
+  assert.match(idle, /proxy: "http:\/\/127\.0\.0\.1:8888"/, "first in catalog order when none is assigned");
+});
+
+test("whole-node models assigned to different nodes share one non-swapping group", () => {
+  // GLM on spark1 + Inkling on spark2 each take a whole node. Separate exclusive
+  // groups would make llama-swap run one's cmdStop (stop.sh) whenever the other
+  // is requested, so they would keep killing each other although the composer
+  // verified they fit side by side.
+  const mk = (id, node, port, weightGB) => ({
+    id, placement: "single", nodes: [node], servedModel: id, port, weightGB,
+    launch: {
+      [node]: { target: "local", start: { cmd: `/x/${id}/start.sh` }, stop: { cmd: `/x/${id}/stop.sh` },
+        ready: { host: "127.0.0.1", port, servedModel: id } },
+    },
+  });
+  const cat = {
+    models: [mk("big-a", "spark1", 8889, 110), mk("big-b", "spark2", 8010, 100), mk("other-big", "spark1", 8000, 100)],
+    getModel: (id) => cat.models.find((m) => m.id === id) || null,
+    nodeBudgetGB: () => 113,
+    nodeCapacityGB: () => 121,
+    reserveGB: () => 8,
+  };
+  const groupOf = (y, name) => {
+    const groups = y.slice(y.indexOf("groups:")).split(/\n(?= {2}")/);
+    return groups.find((g) => g.includes(`- "${name}"`));
+  };
+  const y = generateLlamaSwapConfig(cat, { spark1: ["big-a"], spark2: ["big-b"] });
+  const g = groupOf(y, "big-a");
+  assert.ok(g && g.includes('- "big-b"'), "both assigned models in one group");
+  assert.match(g, /swap: false/);
+  // An unassigned whole-node model still swaps them out on demand.
+  assert.match(groupOf(y, "other-big"), /swap: true\n {4}exclusive: true/);
+  // A lone whole-node model keeps its own exclusive group.
+  const lone = generateLlamaSwapConfig(cat, { spark1: ["big-a"] }, { onDemand: false });
+  assert.match(lone, /"whole-node:big-a":/);
 });
 
 test("a gateway:false brick is kept out of the llama-swap config", () => {
@@ -350,4 +445,50 @@ test("the gateway config only advertises modalities llama-swap accepts", () => {
   const yaml = generateLlamaSwapConfig(catalog, { spark1: ["q"] });
   assert.match(yaml, /in: \[text, image\]/);
   assert.doesNotMatch(yaml, /video/);
+});
+
+// llama-swap runs with -watch-config: ANY write to its config makes it reload,
+// and a reload stops every running model through its cmdStop — the recipe's
+// stop.sh. Re-applying an unchanged assignment rewrote the identical file and
+// killed GLM mid-benchmark (2026-12-11). An unchanged config must not be touched.
+test("an unchanged llama-swap config is not rewritten (a rewrite reloads and stops every model)", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "lsw-"));
+  const p = path.join(dir, "config.yaml");
+  assert.equal(writeConfigIfChanged(p, "a: 1\n"), true);
+  const old = new Date(Date.now() - 60_000);
+  fs.utimesSync(p, old, old);
+  assert.equal(writeConfigIfChanged(p, "a: 1\n"), false);
+  assert.equal(fs.statSync(p).mtimeMs, old.getTime(), "file must not be touched");
+  assert.equal(writeConfigIfChanged(p, "a: 2\n"), true);
+  assert.equal(fs.readFileSync(p, "utf8"), "a: 2\n");
+});
+
+// llama-swap stops EVERY running model when it reloads its config, through each
+// model's cmdStop. Adding a model to spark2 changed the file, so the reload ran
+// GLM's stop.sh on spark1 although the composer kept it (2026-12-11). An
+// assigned model's lifecycle is the composer's (it stops what leaves the
+// assignment itself), so its cmdStop must not stop the recipe: llama-swap only
+// drops its keeper, and the idempotent cmd re-adopts the running server.
+// Unassigned on-demand models keep the real stop so swapping still works.
+test("a config reload never stops an assigned model on any node", () => {
+  const mk = (id, node, port) => ({
+    id, placement: "single", nodes: [node], servedModel: id, port, weightGB: 40,
+    launch: {
+      [node]: { target: "local", start: { cmd: `/x/${id}/start.sh` }, stop: { cmd: `/x/${id}/stop.sh` },
+        ready: { host: "127.0.0.1", port, servedModel: id } },
+    },
+  });
+  const cat = {
+    models: [mk("a1", "spark1", 8889), mk("b2", "spark2", 8010), mk("idle", "spark1", 8000)],
+    getModel: (id) => cat.models.find((m) => m.id === id) || null,
+    nodeBudgetGB: () => 113,
+    nodeCapacityGB: () => 121,
+    reserveGB: () => 8,
+  };
+  const entry = (y, name) => y.slice(y.indexOf(`  "${name}":`)).split(/\n(?= {2}"|\S)/)[0];
+  const y = generateLlamaSwapConfig(cat, { spark1: ["a1"], spark2: ["b2"] });
+  assert.doesNotMatch(entry(y, "a1"), /stop\.sh/, "assigned spark1 model: reload must not run stop.sh");
+  assert.doesNotMatch(entry(y, "b2"), /stop\.sh/, "assigned spark2 model: reload must not run stop.sh");
+  assert.match(entry(y, "a1"), /start\.sh/, "still started through the gateway");
+  assert.match(entry(y, "idle"), /cmdStop: bash -c '\/x\/idle\/stop\.sh'/, "on-demand model keeps its real stop");
 });

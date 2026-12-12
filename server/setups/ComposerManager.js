@@ -1,12 +1,13 @@
 import fs from "fs";
 import { spawn, execFile } from "child_process";
 import { ModelCatalog } from "./ModelCatalog.js";
-import { generateLlamaSwapConfig } from "./llamaSwapGen.js";
+import { generateLlamaSwapConfig, writeConfigIfChanged } from "./llamaSwapGen.js";
 import { allocateNode } from "./nodeAlloc.js";
 import { parseLoadPhase, loadProgress } from "./loadProgress.js";
 import { ModelStats } from "./ModelStats.js";
 import { COMPOSITIONS_PATH, LLAMA_SWAP_CONFIG_PATH, LLAMA_SWAP_URL } from "../config.js";
 import { childEnv } from "./childEnv.js";
+import { getSettings } from "../settings.js";
 
 const DETECT_INTERVAL_MS = 5000;
 const READY_TIMEOUT_MS = 180000;
@@ -967,10 +968,15 @@ export class ComposerManager {
       // 1. Config first: it defines placement, the per-model GPU_UTIL and the
       //    exclusivity groups llama-swap needs before it can load anything.
       try {
-        const yaml = generateLlamaSwapConfig(this.catalog, assignment);
-        fs.writeFileSync(LLAMA_SWAP_CONFIG_PATH, yaml);
-        this._appendLog(`Regenerated llama-swap config → ${LLAMA_SWAP_CONFIG_PATH}`);
-        await sleep(3000); // let -watch-config pick it up
+        const yaml = generateLlamaSwapConfig(this.catalog, assignment, {
+          onDemand: getSettings().gatewayOnDemand,
+        });
+        if (writeConfigIfChanged(LLAMA_SWAP_CONFIG_PATH, yaml)) {
+          this._appendLog(`Regenerated llama-swap config → ${LLAMA_SWAP_CONFIG_PATH}`);
+          await sleep(3000); // let -watch-config pick it up
+        } else {
+          this._appendLog("llama-swap config unchanged (no reload)");
+        }
       } catch (e) {
         this._appendLog(`[warn] llama-swap regen failed: ${e.message}`);
       }
