@@ -56,13 +56,13 @@ export function ModelSetupPill({ state, onClick }: ModelSetupPillProps) {
     <button
       type="button"
       onClick={onClick}
-      className="inline-flex items-center gap-2 rounded-full border border-border bg-surface-elevated px-3 py-1.5 text-xs text-muted transition-colors hover:bg-surface-hover"
+      className="inline-flex max-w-full min-w-0 items-center gap-2 rounded-full border border-border bg-surface-elevated px-3 py-1.5 text-xs text-muted transition-colors hover:bg-surface-hover"
       title={title}
       aria-label="Model setup"
     >
       <BotIcon className="h-3.5 w-3.5 text-accent" />
       <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${phaseDotClass(state?.phase)}`} />
-      <span className="max-w-[14rem] truncate text-text">{label}</span>
+      <span className="min-w-0 truncate text-text">{label}</span>
     </button>
   );
 }
