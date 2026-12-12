@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import assert from "node:assert/strict";
-import { validateAssignment, ComposerManager } from "../ComposerManager.js";
+import { validateAssignment, ComposerManager, staleGatewayModels } from "../ComposerManager.js";
 import { generateLlamaSwapConfig, writeConfigIfChanged } from "../llamaSwapGen.js";
 import { ModelCatalog } from "../ModelCatalog.js";
 import { ModelStats } from "../ModelStats.js";
@@ -267,6 +267,16 @@ test("a gatewayUpstream brick is relayed by llama-swap but never listed as a cha
 
   const plain = generateLlamaSwapConfig(catOf(mk({})), { spark2: ["clef"] });
   assert.doesNotMatch(plain, /"clef":/, "without the flag a gateway:false brick stays out");
+});
+
+test("an Apply does not treat a relayed gatewayUpstream brick as stale", () => {
+  // llama-swap has only an unload-ALL endpoint: one 'stale' name made every
+  // Apply drop GLM and Inkling from the gateway just because clef-2 (started
+  // directly, relayed by llama-swap) was not in the chat-model list.
+  const unit = (id, model) => ({ id, model: { servedModel: id, ...model }, spec: { ready: { servedModel: id } } });
+  const desired = [unit("glm", {}), unit("clef", { gateway: false, gatewayUpstream: true }), unit("jeff", { gateway: false })];
+  assert.deepEqual(staleGatewayModels(["glm", "clef"], desired), []);
+  assert.deepEqual(staleGatewayModels(["glm", "old", "jeff"], desired), ["old", "jeff"]);
 });
 
 // A dual brick is probed once per node it occupies, and every probe hits the

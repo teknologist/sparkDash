@@ -36,6 +36,23 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
  *
  * @returns {{ok:boolean, perNode:Record<string,{models:string[],ramUsed:number,ramCap:number,budget:number,over:boolean}>, errors:string[], warnings:string[]}}
  */
+/**
+ * Served names loaded in llama-swap that the assignment does not want. A
+ * `gatewayUpstream` brick (clef-2) is started directly yet also sits in
+ * llama-swap as an unlisted relay, so it counts as wanted — otherwise every
+ * Apply would see it as stale and unload the whole gateway.
+ * @param {string[]} loaded
+ * @param {{id: string, model: object, spec: object}[]} desired
+ */
+export function staleGatewayModels(loaded, desired) {
+  const wanted = new Set(
+    desired
+      .filter((u) => u.model.gateway !== false || u.model.gatewayUpstream)
+      .map((u) => u.spec.ready?.servedModel || u.model.servedModel || u.id)
+  );
+  return loaded.filter((m) => !wanted.has(m));
+}
+
 export function validateAssignment(catalog, assignment) {
   const errors = [];
   const warnings = [];
@@ -985,7 +1002,7 @@ export class ComposerManager {
       //    no per-model unload endpoint, so this is all-or-nothing; skip it
       //    entirely when the loaded set is already a subset of the desired one.
       const loaded = await this._gatewayRunning();
-      const stale = loaded.filter((m) => !desiredNames.includes(m));
+      const stale = staleGatewayModels(loaded, desired);
       if (stale.length) {
         this._appendLog(`Unloading via gateway (not in assignment): ${stale.join(", ")}`);
         await this._gatewayUnloadAll();
