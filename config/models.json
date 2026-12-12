@@ -859,11 +859,11 @@
         "spark2",
         "spark1"
       ],
-      "weightGB": 64,
+      "weightGB": 52,
       "port": 8010,
       "servedModel": "Inkling-2-Mini",
       "container": "inkling2-mini-tf",
-      "notes": "MiaAI-Lab Inkling-2-Mini-DGX-Spark-TensorFold @fa47a7e (recipe v3.5, patches 0001-0050) in ~/deploy/inkling2-mini on each node (.env: PORT=8010, SERVED_NAME=Inkling-2-Mini). TensorFold dc2ca8a1 (PR #4441), image tensorfold-inkling2:c4-dc2ca8a* built locally. Checkpoint thinkingmachines/Inkling-2-Mini@7a67ae23 (~18.8 GB) + incoai/Inkling-2-Mini-DFlash2@4f9088ea under ~/models/hf. 26.4B total / 3.4B active looped MoE (NVFP4/MXFP8), native vision. Defaults: 262K ctx a stream, PARALLEL 8 (each stream reserves its full window, ~36.7 GiB fp8 KV), engine ~60 GiB; the prompt cache takes what is left after a 9 GiB reserve, so it takes the WHOLE node. Full slots reject rather than queue. Upstream: ~69 tok/s 1 stream (regular ckpt), ~194 agg at 8, ~5.8K tok/s prefill 4K. Placed on spark2 beside GLM 1210 on spark1. Added 2026-12-11.",
+      "notes": "MiaAI-Lab Inkling-2-Mini-DGX-Spark-TensorFold @fa47a7e (recipe v3.5, patches 0001-0050) in ~/deploy/inkling2-mini on each node (.env: PORT=8010, SERVED_NAME=Inkling-2-Mini). TensorFold dc2ca8a1 (PR #4441), image tensorfold-inkling2:c4-dc2ca8a* built locally. Checkpoint thinkingmachines/Inkling-2-Mini@7a67ae23 (~18.8 GB) + incoai/Inkling-2-Mini-DFlash2@4f9088ea under ~/models/hf. 26.4B total / 3.4B active looped MoE (NVFP4/MXFP8), native vision. Defaults: 262K ctx a stream, PARALLEL 8 (each stream reserves its full window, ~36.7 GiB fp8 KV), engine ~60 GiB; the prompt cache takes what is left after a 9 GiB reserve, so it takes the WHOLE node. Full slots reject rather than queue. Upstream: ~69 tok/s 1 stream (regular ckpt), ~194 agg at 8, ~5.8K tok/s prefill 4K. Placed on spark2 beside GLM 1210 on spark1. Added 2026-12-11. Local config 2026-12-12: PARALLEL=4 in ~/deploy/inkling2-mini/.env (both nodes) to leave room for clef-2 on spark2; measured 46.4 GiB GPU, ~51 GiB used (P=8 was 66.5 GiB GPU).",
       "maxContext": 262144,
       "inputs": [
         "text",
@@ -874,7 +874,7 @@
       ],
       "tools": true,
       "quant": "NVFP4 experts + MXFP8 (ModelOpt, TensorFold)",
-      "description": "Inkling 2 Mini (26B looped MoE, 3.4B active) on ONE Spark with TensorFold: DFlash2 drafts, FP8 KV, 262K context x8 streams, image input.",
+      "description": "Inkling 2 Mini (26B looped MoE, 3.4B active) on ONE Spark with TensorFold: DFlash2 drafts, FP8 KV, 262K context x4 streams, image input.",
       "launch": {
         "spark2": {
           "target": "ssh",
@@ -1147,6 +1147,66 @@
             "port": 8006,
             "servedModel": "gliformer-large-v1",
             "endpoint": "/healthz",
+            "match": "model"
+          }
+        }
+      }
+    },
+    {
+      "id": "clef-2",
+      "displayName": "Clef-2 (Cloudflare, FP8 experts)",
+      "backend": "transformers",
+      "placement": "single",
+      "nodes": [
+        "spark2"
+      ],
+      "weightGB": 46,
+      "port": 8012,
+      "servedModel": "clef-2",
+      "gateway": false,
+      "gatewayUpstream": true,
+      "notes": "Cloudflare/clef-2 decision model (Qwen4-MoE backbone + joint schema head) serving the Jev/SystemOne API on POST /v1/systemone - alternative to jeff-systemone. NOT a chat model, so gateway:false (the composer starts it directly) with gatewayUpstream:true: llama-swap lists it as unlisted so the AI Gateway (which can reach only spark1:9090) relays POST /upstream/clef-2/v1/systemone to spark2. Never a whole-node model: it only takes space left beside a main model (spark2 next to Inkling-2-Mini at PARALLEL=4). Runtime ~/deploy/clef2/fp8.sh: BF16 checkpoint, the 40 MoE expert modules converted to FP8 at load (transformers FineGrainedFP8Config), the 38 GiB layer-1 n-gram table memory-mapped from ~/deploy/clef2/fp8/ngram.bin (reclaimable page cache, CPU lookup). MEASURED spark2 2026-12-12: 44 GiB GPU, ~45 GiB used beside Inkling, load 48-94 s + Triton warm-up; eval MMLU-285 276 (96.8%), GSM8K-200 182, noul-200 163, p50 248 ms / p95 348 ms (~230 tok), 2.1K tok 1.45 s, 7.2K tok 6.4 s. Q6_K_XL GGUF (llama.cpp) tied on quality but slower (p50 354 ms, 7.2K 10.6 s), 8K max and 15 GiB pinned shmem - rejected. Installed on spark2 only (spark1 has no room beside GLM 1210). Added 2026-12-12.",
+      "maxContext": 16384,
+      "inputs": [
+        "text"
+      ],
+      "outputs": [
+        "text"
+      ],
+      "tools": false,
+      "quant": "FP8 experts (bf16 rest)",
+      "description": "Clef-2 decision model (Cloudflare): choice, score and noul questions over the Jev/SystemOne wire format. 16K-token state.",
+      "launch": {
+        "spark2": {
+          "target": "ssh",
+          "host": "Spark2",
+          "env": {
+            "CLEF2_PORT": "8012"
+          },
+          "startTimeoutMs": 900000,
+          "start": {
+            "cmd": "/home/eric/deploy/clef2/fp8.sh",
+            "args": [
+              "start"
+            ]
+          },
+          "stop": {
+            "cmd": "/home/eric/deploy/clef2/fp8.sh",
+            "args": [
+              "stop"
+            ]
+          },
+          "status": {
+            "cmd": "/home/eric/deploy/clef2/fp8.sh",
+            "args": [
+              "status"
+            ]
+          },
+          "ready": {
+            "host": "10.100.72.1",
+            "port": 8012,
+            "servedModel": "clef-2",
+            "endpoint": "/health",
             "match": "model"
           }
         }

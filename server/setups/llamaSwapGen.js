@@ -97,7 +97,11 @@ export function generateLlamaSwapConfig(catalog, assignment, { onDemand = true }
     // /v1/systemone only), so llama-swap could neither health-check nor proxy
     // them; advertising one would hand clients a model that 404s. The composer
     // starts them directly instead — see ComposerManager's directUnits.
-    if (model.gateway === false) continue;
+    // Exception: `gatewayUpstream` bricks (clef-2) are still started directly
+    // but emitted UNLISTED, so the AI Gateway — which reaches only llama-swap on
+    // spark1, not spark2's private link — can relay their own API through
+    // llama-swap's /upstream/<served>/… route.
+    if (model.gateway === false && !model.gatewayUpstream) continue;
     const name = servedOf(model, launchNode);
     if (seenNames.has(name) || (!placedOn[model.id] && placedNames.has(name))) continue;
     seenNames.add(name);
@@ -221,7 +225,12 @@ export function generateLlamaSwapConfig(catalog, assignment, { onDemand = true }
     // "executable file not found".
     if (!placedOn[b.model.id]) lines.push(`    cmdStop: bash -c '${stopCmd || "true"}'`);
     lines.push(`    proxy: "${base}"`);
-    lines.push("    checkEndpoint: /v1/models");
+    if (b.model.gatewayUpstream) {
+      lines.push("    unlisted: true");
+      lines.push(`    checkEndpoint: ${b.ready.endpoint || "/v1/models"}`);
+    } else {
+      lines.push("    checkEndpoint: /v1/models");
+    }
 
     // Advertise the model's real capabilities on GET /v1/models. llama-swap
     // SYNTHESISES that response from this config rather than proxying the

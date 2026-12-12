@@ -232,12 +232,41 @@ test("a gateway:false brick is kept out of the llama-swap config", () => {
   // proxy it, so advertising it would hand clients a model that 404s. The
   // composer starts those directly instead.
   const cat = new ModelCatalog();
-  const direct = cat.models.find((m) => m.gateway === false);
+  const direct = cat.models.find((m) => m.gateway === false && !m.gatewayUpstream);
   if (!direct) return; // no such brick in the catalog right now
   const node = Object.keys(direct.launch)[0];
   const yaml = generateLlamaSwapConfig(cat, { [node]: [direct.id] });
   const served = direct.servedModel || direct.id;
   assert.doesNotMatch(yaml, new RegExp(`"${reEsc(served)}":`));
+});
+
+test("a gatewayUpstream brick is relayed by llama-swap but never listed as a chat model", () => {
+  // clef-2 serves /v1/systemone on spark2's private link, which the AI Gateway
+  // cannot reach — only llama-swap on spark1 is. llama-swap's /upstream/<name>/…
+  // route is the relay, so the brick must be in the config, but unlisted: a
+  // client picking it from /v1/models for chat would only get 404s.
+  const mk = (extra) => ({
+    id: "clef", placement: "single", nodes: ["spark2"], servedModel: "clef", port: 8012, weightGB: 46, gateway: false,
+    launch: {
+      spark2: { target: "ssh", host: "Spark2", start: { cmd: "/x/start" }, stop: { cmd: "/x/stop" },
+        ready: { host: "10.100.72.1", port: 8012, servedModel: "clef", endpoint: "/health", match: "model" } },
+    },
+    ...extra,
+  });
+  const catOf = (m) => ({
+    models: [m],
+    getModel: (id) => (id === m.id ? m : null),
+    nodeBudgetGB: () => 113,
+    nodeCapacityGB: () => 121,
+  });
+  const relayed = generateLlamaSwapConfig(catOf(mk({ gatewayUpstream: true })), { spark2: ["clef"] });
+  const block = relayed.slice(relayed.indexOf('  "clef":'), relayed.indexOf("groups:"));
+  assert.match(block, /proxy: "http:\/\/10\.100\.72\.1:8012"/);
+  assert.match(block, /unlisted: true/);
+  assert.match(block, /checkEndpoint: \/health/, "it has no chat API, so probe its own health path");
+
+  const plain = generateLlamaSwapConfig(catOf(mk({})), { spark2: ["clef"] });
+  assert.doesNotMatch(plain, /"clef":/, "without the flag a gateway:false brick stays out");
 });
 
 // A dual brick is probed once per node it occupies, and every probe hits the
